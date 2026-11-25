@@ -55,6 +55,8 @@ into the folder containing Game.exe. [Download the latest release](https://githu
 - **The ragdoll camera.** While the player himself is a ragdoll and while he gets up, the camera circles his body:
   the mouse turns it round him, the wheel brings it nearer or further, and it keeps out of walls and cars; it blends
   back into the game's camera once he is up.
+  On loaders with the camera provider SDK, higher-priority cameras can take over the view and the orbit releases
+  its input capture until it draws again. Older loaders use the legacy camera and input API.
 - **The dodge fix.** The original game's pedestrians who jump out of a car's way were hit where they had stood, not
   where they landed; they are tested where they are.
 
@@ -118,6 +120,8 @@ Run `python tools/analyze_driver_pull.py <capture>` for the elbow path relative 
 and the time of the fastest change in the IK correction. Older captures retain their original fields.
 
 ## Building
+
+Use a MafiaModLoader SDK that declares `camera_provider` and `camera_action_capture`.
 
 MafiaModLoader's repository beside this one (or `-DMML_ROOT=<its path>`), Visual Studio 2022 with the x86 tools:
 

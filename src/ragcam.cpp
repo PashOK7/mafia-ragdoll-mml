@@ -15,6 +15,7 @@ constexpr float kRad = 0.01745329f;
 constexpr float kNotch = 0.87f;          // the distance times this per wheel notch forward (nearer)
 constexpr float kCountsPerAim = 400.0f;  // an "Aim X" of 1.0 for a frame is 400 of the mouse's counts
 constexpr float kCountsPerNotch = 120;   // a wheel notch: 120 counts on the mouse's z axis (read 0.3 of Cycle Up a notch)
+constexpr int kDesktopCameraPriority = 0;
 
 struct Config {
     bool on = true;
@@ -29,21 +30,30 @@ struct Config {
 int g_slotX = -1, g_slotY = -1, g_slotUp = -1, g_slotDown = -1;
 bool g_want;               // a target was given this tick
 V3 g_target;               // the point circled (world)
-bool g_overriding;         // camera_override is ours
+enum class CameraApi { None, Legacy, Provider };
+CameraApi g_cameraApi;
 bool g_have;               // the orbit is set up (from the game's camera's place)
 bool g_captured;           // the mouse's actions kept from the game
 V3 g_smooth;               // the point followed, softened
 float g_yaw, g_pitch, g_dist;
 V3 g_lastEye, g_lastFwd;
-float g_blendLeft;
-LARGE_INTEGER g_last, g_freq;
+double g_blendUntil, g_last;
+float g_blendDuration;
+LARGE_INTEGER g_freq;
 unsigned g_frames, g_walls;
 float g_wheelSeen;         // the last wheel's value read (the state shows it)
 
+double Now() {
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    return static_cast<double>(ticks.QuadPart) / g_freq.QuadPart;
+}
+
 void Capture(bool on) {
-    if (on == g_captured) return;
+    if (on == g_captured || g_cameraApi == CameraApi::None) return;
+    const auto capture = g_cameraApi == CameraApi::Provider ? H->camera_action_capture : H->action_capture;
     for (int s : {g_slotX, g_slotY, g_slotUp, g_slotDown})
-        if (s >= 0) H->action_capture(M, s, on ? 1 : 0);
+        if (s >= 0) capture(M, s, on ? 1 : 0);
     g_captured = on;
 }
 
@@ -94,9 +104,8 @@ void Orbit(float dt, V3 *eye, V3 *fwd) {
 
 int View(MmlViewCamera *c, void *) {
     if (H->mission_state() == MML_MISSION_LOADING) return 0;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    float dt = std::clamp(static_cast<float>(now.QuadPart - g_last.QuadPart) / static_cast<float>(g_freq.QuadPart), 0.0f, 0.1f);
+    const double now = Now();
+    const float dt = static_cast<float>(std::clamp(now - g_last, 0.0, 0.1));
     g_last = now;
     V3 eye, fwd;
     if (g_want) {
@@ -104,14 +113,13 @@ int View(MmlViewCamera *c, void *) {
         Orbit(dt, &eye, &fwd);
         g_lastEye = eye;
         g_lastFwd = fwd;
-    } else if (g_have && g_blendLeft > 0) {
+    } else if (g_have && now < g_blendUntil) {
         // from where the orbit left off into the game's camera, eased
-        float s = 1.0f - g_blendLeft / std::max(g_cfg.blend, 1e-3f);
+        float s = std::clamp(1.0f - static_cast<float>(g_blendUntil - now) / g_blendDuration, 0.0f, 1.0f);
         s = s * s * (3 - 2 * s);
         V3 ge{c->world[12], c->world[13], c->world[14]}, gf{c->world[8], c->world[9], c->world[10]};
         eye = g_lastEye + (ge - g_lastEye) * s;
         fwd = Norm(g_lastFwd + (gf - g_lastFwd) * s, gf);
-        g_blendLeft -= dt;
     } else {
         g_have = false;
         return 0;
@@ -125,10 +133,22 @@ int View(MmlViewCamera *c, void *) {
     return 1;
 }
 
-void Give(bool on) {
-    if (on == g_overriding) return;
-    H->camera_override(M, on ? View : nullptr, nullptr);
-    g_overriding = on;
+void TakeCamera() {
+    if (g_cameraApi != CameraApi::None) return;
+    if (MML_HAS(H, camera_action_capture) && H->camera_action_capture && H->camera_provider) {
+        if (H->camera_provider(M, kDesktopCameraPriority, View, nullptr)) g_cameraApi = CameraApi::Provider;
+    } else if (H->camera_override(M, View, nullptr)) {
+        g_cameraApi = CameraApi::Legacy;
+    }
+}
+
+void ReleaseCamera() {
+    Capture(false);
+    if (g_cameraApi == CameraApi::Provider) H->camera_provider(M, 0, nullptr, nullptr);
+    if (g_cameraApi == CameraApi::Legacy) H->camera_override(M, nullptr, nullptr);
+    g_cameraApi = CameraApi::None;
+    g_have = false;
+    g_blendUntil = 0;
 }
 
 } // namespace
@@ -149,36 +169,44 @@ void Settings() {
         g_slotUp = H->action_slot("Cycle Up");
         g_slotDown = H->action_slot("Cycle Down");
         QueryPerformanceFrequency(&g_freq);
-        QueryPerformanceCounter(&g_last);
+        g_last = Now();
     }
 }
 
 void Follow(const V3 *target) {
     bool want = target && g_cfg.on;
     if (want) {
-        if (!g_want) { g_blendLeft = 0; Capture(true); Give(true); }
+        if (!g_want) {
+            g_blendUntil = 0;
+            g_last = Now();
+            TakeCamera();
+            Capture(true);
+        }
         g_target = *target;
     } else if (g_want) {
         Capture(false);
-        g_blendLeft = g_have ? g_cfg.blend : 0;
+        // The transition ends even if a higher-priority camera keeps View from running.
+        g_blendDuration = g_cfg.blend;
+        g_blendUntil = g_have && g_blendDuration > 0 ? Now() + g_blendDuration : 0;
     }
     g_want = want;
-    // given back once the blend is over (another mod's camera, a free camera, gets it again when it asks)
-    if (!g_want && g_overriding && g_blendLeft <= 0) { Give(false); g_have = false; }
+    if (!g_want && g_cameraApi != CameraApi::None && (!g_blendUntil || Now() >= g_blendUntil))
+        ReleaseCamera();
 }
 
 void Stop() {
-    Capture(false);
-    Give(false);
-    g_want = g_have = false;
-    g_blendLeft = 0;
+    ReleaseCamera();
+    g_want = false;
 }
 
 std::string State() {
-    return Fmt("{\"on\":%s,\"following\":%s,\"blending\":%s,\"overriding\":%s,\"frames\":%u,\"walls\":%u,\"yaw\":%.1f,"
+    const char *api = g_cameraApi == CameraApi::Provider ? "provider" : g_cameraApi == CameraApi::Legacy ? "legacy" : "none";
+    return Fmt("{\"on\":%s,\"following\":%s,\"blending\":%s,\"overriding\":%s,\"api\":\"%s\",\"frames\":%u,\"walls\":%u,\"yaw\":%.1f,"
                "\"pitch\":%.1f,\"distance\":%.2f,\"wheel_seen\":%.3f}",
-               g_cfg.on ? "true" : "false", g_want ? "true" : "false", !g_want && g_blendLeft > 0 ? "true" : "false",
-               g_overriding ? "true" : "false", g_frames, g_walls, g_yaw / kRad, g_pitch / kRad, g_dist, g_wheelSeen);
+               g_cfg.on ? "true" : "false", g_want ? "true" : "false",
+               (!g_want && g_blendUntil && Now() < g_blendUntil) ? "true" : "false",
+               g_cameraApi != CameraApi::None ? "true" : "false", api,
+               g_frames, g_walls, g_yaw / kRad, g_pitch / kRad, g_dist, g_wheelSeen);
 }
 
 } // namespace ragcam

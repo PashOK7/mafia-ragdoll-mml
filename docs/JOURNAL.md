@@ -1119,3 +1119,19 @@ The obstruction query runs on the resolved car at the native entry branch. A bod
 ## 2026-11-24 — Player archive validation (0.1.59)
 
 Both labs passed 16 extraction assertions each after installing the combined archive into an empty mod layout and again after upgrading only the ragdoll in the public v0.1.10 bundle. The older host also passed the Falconer late-arrival replay in both builds. The four standalone fixtures passed. The two archives contain the same ragdoll DLL used for the seat regressions. The [release notes](RELEASE-0.1.59.md) identify the tested upgrade and the SDK patch for source builds.
+
+## 2026-11-25 — Prioritized ragdoll orbit camera (0.1.60)
+
+The orbit registers a priority 0 camera provider and scopes Aim X, Aim Y and the two camera-cycle
+actions to that provider. Higher-priority cameras keep their view while the body is simulated.
+The orbit's recovery blend follows a wall-clock deadline even when its callback is preempted.
+Hosts with the older ABI use the existing legacy camera and action capture.
+
+Both builds passed the two-provider replay, including mouse capture after resumption, expiration
+while preempted and cleanup on a same-mission load. Both exercised the same 0.1.60 DLL with the
+public host from the v0.1.10 bundle and passed the legacy-camera path. Both lab hosts were
+restored to the current build after the comparison.
+
+DLL SHA-256 `C1E855F9F0D9A0141D3407B97D9EE10C0CCFFE7448F1C2E09A656DA00E7D1EDE`
+is installed in Mafia10Fixes. The previous files are in
+`mml/backup-ragcam-provider-40fed64fa80a4e10952900121a17805d/`. The owner copy was closed.
