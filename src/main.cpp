@@ -60,6 +60,8 @@ void OnEvent(const MmlEvent *ev, void *) {
     case MML_EVENT_HUMAN_HIT:
     case MML_EVENT_PEDESTRIAN_HIT: if (!loading) core::OnHit(*ev); break;
     case MML_EVENT_BULLET_HIT: if (!loading && ev->bullet) dogs::Bullet(*ev->bullet); break;
+    case MML_EVENT_TRANSPORT_OCCUPANT_KILL:
+    case MML_EVENT_TRAFFIC_DRIVER_CLONE: core::OnTransportModel(*ev); break;
     case MML_EVENT_ACTOR_DESTROYED: core::OnActorDestroyed(ev->actor); break;
     case MML_EVENT_EXPLOSION: if (ev->explosion && !loading) core::OnExplosion(*ev->explosion); break;
     case MML_EVENT_CAR_EXPLODED: if (!loading) core::OnCarExploded(ev->actor); break;
@@ -114,10 +116,19 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the car interaction SDK");
         return 1;
     }
+    if (!MML_HAS(H, transport_occupant_flags) || !H->transport_occupant_flags) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with transport occupant events");
+        return 1;
+    }
     // the build's addresses (game_build.h: this module's own copy of the tables)
     uintptr_t ls3d = H->module_base("LS3DF.dll");
     if (!ls3d || !game::Detect(ls3d)) {
         H->log(M, MML_LOG_ERROR, "not a Mafia build the ragdolls know (Game.exe %s, LS3DF.dll %s)", game::ExeName(), game::Ls3dName());
+        return 1;
+    }
+    if (!H->subscribe(M, MML_EVENT_TRANSPORT_OCCUPANT_KILL, OnEvent, nullptr) ||
+        !H->subscribe(M, MML_EVENT_TRAFFIC_DRIVER_CLONE, OnEvent, nullptr)) {
+        H->log(M, MML_LOG_ERROR, "the loader could not install transport occupant events");
         return 1;
     }
     for (MmlEventType t : {MML_EVENT_MISSION_TICK, MML_EVENT_RENDER_BEGIN, MML_EVENT_RENDER_WORLD, MML_EVENT_RENDER_END,

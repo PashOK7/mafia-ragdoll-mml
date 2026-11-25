@@ -1152,3 +1152,19 @@ DLL SHA-256 `56B4C68C55AEC41BFC1A3A9F42FD15926A893207C33769BF7D05C52218EE9C6A`
 is installed in Mafia10Fixes with the matching host and verified on disk. The previous files are in
 `mml/backup-car-interaction-sdk-4fea421dedfa4806b9af34b7dba7f01b/`. Windows refused automated
 startup of that copy with error 740.
+
+## 2026-11-25 — Transport occupant events (0.1.62)
+
+The loader supplies the road and railway occupant models before the native death pose, and the
+original and cloned traffic driver models during native extraction. The mod revalidates
+the observed carrier, model and occupant identity through the SDK. Its simulation keeps the
+same physical body when a traffic driver is promoted to a human actor.
+
+Both labs passed the four-occupant model event checks and the driver-clone handover. The first
+rail shot replay on 1.2 registered one hit from below the tram floor. The complete repeat passed
+both builds. The shot trace still uses the existing mod hooks.
+
+DLL SHA-256 `99DA1217682AB69D113C18A42D87D170661F80B85D7F9BEC3C8BF8A179840109` is installed with
+the matching host in Mafia10Fixes and both labs. Owner backup
+`mml/backup-transport-sdk-2109524782644e23a72d4d074500710e/`. Windows error 740 blocked the
+automated launch of the owner's copy.

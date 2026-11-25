@@ -13,6 +13,7 @@ void Render();                        // RENDER_BEGIN: the bones written over th
 void Rendered();                      // RENDER_WORLD: observe the pose after the actual world drawing
 void RenderEnd();                     // RENDER_END: return the railway passengers' frames to the game
 void OnHit(const MmlEvent &ev);       // HUMAN_HIT, PEDESTRIAN_HIT
+void OnTransportModel(const MmlEvent &ev);
 void OnActorDestroyed(void *actor);
 void OnExplosion(const MmlExplosion &x);   // EXPLOSION: the blast throws the bodies near it
 void OnCarExploded(void *car);              // the native wreck and charred occupant models are ready

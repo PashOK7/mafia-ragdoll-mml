@@ -1030,10 +1030,11 @@ struct RemoveOccupantProp {
 // Roster occupants have no C_human. An exploded traffic car's occupant keeps
 // its physical body and adopts an owned charred model.
 struct Occupant {
-    void *carrier{}, *record{}, *model{}, *frame{};
+    void *carrier{}, *model{}, *frame{};
+    MmlTransportOccupant native{};
     void *clone{};
     unsigned cloneTick{};
-    int slot{}, carriage{};
+    int carriage{};
     bool rail{}, driver{}, sampleDraw{};
     float drawnNeckError = -1;
     std::unique_ptr<void, RemoveOccupantProp> wreckModel;
@@ -1179,18 +1180,10 @@ template<class Visit> bool RosterContains(uintptr_t vector, Visit visit) {
 void PruneOccupants() {
     std::erase_if(g_occupants, [](const Occupant &o) {
         if (o.wreckModel) return false;
-        bool present = false;
-        auto check = [&] {
-            const uintptr_t vector = o.rail ? reinterpret_cast<uintptr_t>(o.carrier) + 0x254 : game::Exe().trafficElements;
-            if (!RosterContains(vector, [&](void *p) { return p == o.record; })) return;
-            const int state = o.rail ? game::at<int>(o.record, 0) : 0;
-            // Native animation completion moves the body to 18 (passenger) or 20 (driver).
-            present = game::at<void *>(o.record, o.slot) == o.model &&
-                (o.rail ? (state == 17 || state == 18 || (o.driver && state == 20)) :
-                 game::at<uint8_t>(o.record, 0) && game::at<void *>(o.record, 12) == o.carrier &&
-                 (!o.driver || game::at<uint8_t>(o.carrier, game::g_exe == &game::kExe10 ? 0x2071 : 0x2131)));
-        };
-        return !Guarded(check) || !present;
+        const uint32_t flags = H->transport_occupant_flags(M, &o.native);
+        if (!(flags & MML_TRANSPORT_OCCUPANT_PRESENT)) return true;
+        if (o.rail) return !(flags & (MML_TRANSPORT_OCCUPANT_DYING | MML_TRANSPORT_OCCUPANT_DEAD));
+        return o.driver && !(flags & MML_TRANSPORT_OCCUPANT_DEAD);
     });
 }
 
@@ -1537,43 +1530,22 @@ int __fastcall RailwayHit(void *rail, void *edx, int type, V3 *dir, V3 *from, V3
     return TransportHit(originalRailHit, rail, edx, type, dir, from, pos, damage, attacker, flags, frame);
 }
 
-void TrafficDeath(MmlMidContext *ctx, void *) {
-    auto capture = [&] {
-        if (!g_cfg.enabled) return;
-        void *car = reinterpret_cast<void *>(ctx->ecx);
-        RosterContains(game::Exe().trafficElements, [&](void *record) {
-            if (!record || !game::at<uint8_t>(record, 0) || game::at<void *>(record, 12) != car) return false;
-            for (int slot : {28, 32}) {
-                void *model = game::at<void *>(record, slot);
-                if (!model || model != reinterpret_cast<void *>(ctx->edx)) continue;
-                if (g_transportShot && g_transportShot->carrier == car) g_transportShot->model = model;
-                Occupant o;
-                o.carrier = car; o.record = record; o.model = model; o.slot = slot;
-                o.driver = slot == 28;
-                StartOccupant(std::move(o));
-            }
-            return true;
-        });
-    };
-    Guarded(capture);
-}
-
-void RailDeath(MmlMidContext *ctx, void *) {
+void TransportDeath(const MmlTransportOccupant &native) {
     auto capture = [&] {
         if (!g_cfg.enabled) return;
         Occupant o;
-        o.record = reinterpret_cast<void *>(ctx->ecx);
-        o.carrier = reinterpret_cast<void **>(ctx->esp)[1];
-        if (!o.carrier || !o.record) return;
-        int state = game::at<int>(o.record, 0);
-        if (state == 22) state = game::at<int>(o.record, 0x44);
-        o.rail = true; o.slot = 4;
-        o.model = game::at<void *>(o.record, o.slot);
+        o.native = native;
+        o.carrier = native.carrier;
+        o.model = native.model;
+        o.driver = (native.flags & MML_TRANSPORT_OCCUPANT_DRIVER) != 0;
+        o.rail = native.kind == MML_TRANSPORT_RAIL;
         if (g_transportShot && g_transportShot->carrier == o.carrier) g_transportShot->model = o.model;
-        if (state == 17) return;
-        o.driver = o.record == static_cast<uint8_t *>(o.carrier) + 0x2b0;
-
-        o.carriage = game::at<int>(o.record, 0x18);
+        if (!o.rail) {
+            StartOccupant(std::move(o));
+            return;
+        }
+        if (native.flags & MML_TRANSPORT_OCCUPANT_DYING) return;
+        o.carriage = native.carriage;
         Cabin cabin{};
         if (!o.model || !cabin.Open(o.carrier, o.carriage)) return;
         o.frame = cabin.frame;
@@ -1596,13 +1568,10 @@ void OccupantMovers(std::vector<smoke::Mover> &out) {
     }
 }
 
-// In Do_ThrowCocotFromCar, immediately after the virtual frame duplicate:
-// ESI is Corovacka's driver model, EDI its clone and EBP the exact car.
-void TrafficDriverCloned(MmlMidContext *ctx, void *) {
+void TrafficDriverCloned(const MmlTransportOccupant &native) {
     for (auto &o : g_occupants) {
-        if (o.rail || !o.driver || o.model != reinterpret_cast<void *>(ctx->esi) ||
-            o.carrier != reinterpret_cast<void *>(ctx->ebp)) continue;
-        o.clone = reinterpret_cast<void *>(ctx->edi);
+        if (o.rail || !o.driver || o.model != native.model || o.carrier != native.carrier) continue;
+        o.clone = native.clone;
         o.cloneTick = g_tick;
         break;
     }
@@ -2930,6 +2899,13 @@ void Hooks() {
 
 } // namespace
 
+void OnTransportModel(const MmlEvent &event) {
+    const auto *occupant = event.transport_occupant;
+    if (!occupant) return;
+    if (event.type == MML_EVENT_TRAFFIC_DRIVER_CLONE) TrafficDriverCloned(*occupant);
+    else TransportDeath(*occupant);
+}
+
 // ---- the events
 void Tick(float dt) {
     if (!game::g_exe || !g_cfg.enabled) return;
@@ -3350,7 +3326,7 @@ bool CharTrafficOccupant(Occupant &o, void *wreck) {
         jolt_ragdoll::TransferSeat(o.body.get(), nullptr);
     }
     if (!o.body->RebindModel(model.get(), live, true)) return false;
-    o.record = nullptr;
+    o.native = {};
     o.carrier = wreck;
     o.model = model.get();
     o.body->actor = o.model;
@@ -3586,13 +3562,9 @@ bool Start() {
     knock::Init(mod::Log);
     Settings();
     const bool v10 = game::g_exe == &game::kExe10;
-    const bool traffic = H->hook_mid(M, v10 ? 0x506C00 : 0x4BADD0, TrafficDeath, nullptr);
-    if (!H->hook_mid(M, v10 ? 0x4A8829 : 0x5882B9, TrafficDriverCloned, nullptr))
-        LOG("traffic driver model handover unavailable");
-    const bool rail = H->hook_mid(M, v10 ? 0x4D5160 : 0x484230, RailDeath, nullptr);
     const bool carHit = H->hook(M, v10 ? 0x46A670 : 0x423600, reinterpret_cast<void *>(&CarHit), reinterpret_cast<void **>(&originalCarHit));
     const bool railHit = H->hook(M, v10 ? 0x4E1D90 : 0x490B40, reinterpret_cast<void *>(&RailwayHit), reinterpret_cast<void **>(&originalRailHit));
-    LOG("occupant death pose capture: traffic %d, railway %d; shot impulses: traffic %d, railway %d", traffic, rail, carHit, railHit);
+    LOG("occupant shot impulses: traffic %d, railway %d", carHit, railHit);
     const auto bulletRay=game::Exe().bulletRay;
     if (!H->hook_mid(M,bulletRay,PhysicsBulletStretch,nullptr))
         LOG("physics bullet stretch unavailable");

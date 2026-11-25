@@ -94,6 +94,7 @@ def run(build, capture):
         up = neck_world[4:7]
         drawn_head = [p + .20 * axis / math.hypot(*up) for p, axis in zip(neck_world[12:15], up)]
         old = trace.stat().st_mtime_ns if trace.exists() else None
+        seq = g.call('events.since', limit=1)['latest']
         result = g.tool('input', steps=[{'action': 'Action', 'ms': 110}])
         for _ in range(2):
             g.sleep(250)
@@ -105,6 +106,10 @@ def run(build, capture):
         while time.monotonic() < limit and (not trace.exists() or trace.stat().st_mtime_ns == old):
             time.sleep(.15)
         assert trace.exists() and trace.stat().st_mtime_ns != old, (result, before, door, g.player())
+        clones = g.call('events.since', seq=seq, types='TRAFFIC_DRIVER_CLONE')['events']
+        clones = [e['data'] for e in clones if int(e['data']['model'], 16) == model]
+        assert len(clones) == 1 and int(clones[0]['carrier'], 16) == car, clones
+        assert int(clones[0]['clone'], 16) not in (0, model), clones
         data = trace.read_bytes()
         if capture:
             with capture.open('xb') as out: out.write(data)

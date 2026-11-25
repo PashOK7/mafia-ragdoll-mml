@@ -30,6 +30,7 @@ def check(game):
         assert 0 <= end - begin <= 4096
         return [p for (p,) in struct.iter_unpack('<I', read(begin, end - begin))] if end > begin else []
 
+    seq = game.call('events.since', limit=1)['latest']
     targets = {}
     for record in roster(0x63D848 if v12 else 0x6561A0):
         if not record or not read(record, 1)[0]:
@@ -72,6 +73,14 @@ def check(game):
         if len(targets) == 4:
             break
     assert len(targets) == 4, targets
+
+    events = game.call('events.since', seq=seq, types='TRANSPORT_OCCUPANT_KILL')['events']
+    events = {int(e['data']['model'], 16): e['data'] for e in events}
+    for role, model in targets.items():
+        event = events[model]
+        assert event['kind'] == ('road' if role == 'traffic_driver' else 'rail'), event
+        assert event['driver'] == role.endswith('driver'), event
+        assert event['carriage'] == int(role == 'train_passenger'), event
 
     # Keep observing past the native death clip. Its terminal states differ for
     # passengers and the driver. Ask for a post-draw bone sample at each poll.
