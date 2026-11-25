@@ -1350,128 +1350,69 @@ void ApplyTransportShot(const MmlTransportShot &shot) {
     ++g_corpseHits;
 }
 
-constexpr int kShotExcludeArray=0x2B8, kShotExcludeCount=0x2BC, kShotExcludeMode=0x2B0;
-struct ShotExclusions {
-    void **original=nullptr;
-    int count=0,mode=0;
-    bool active=false;
-    std::array<void *,256> objects{};
-} g_shotExclusions;
+enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, LooseHat };
 
-void SetShotExclusions(void **objects,int count,int mode) {
-    using Set=void (__thiscall *)(void *,void **,int,int);
-    reinterpret_cast<Set>(game::Exe().collExclude)(game::Collision(),objects,count,mode);
+V3 FromApi(MmlVec3 value) { return {value.x, value.y, value.z}; }
+
+int ProjectileExclusions(void **objects, int capacity, void *) {
+    if (!g_cfg.enabled || !g_cfg.bullets) return 0;
+    return static_cast<int>(dogs::AppendShotExclusions(objects, 0, capacity));
 }
 
-void BeforePhysicsBulletStretch(MmlMidContext *, void *) {
-    if (!g_cfg.enabled || !g_cfg.bullets) return;
-    auto exclude=[] {
-        void *coll=game::Collision();
-        auto &saved=g_shotExclusions;
-        if (saved.active) return;
-        const int count=game::at<int>(coll,kShotExcludeCount);
-        auto **original=game::at<void **>(coll,kShotExcludeArray);
-        if (count<0 || count>=(int)saved.objects.size() || (count && !original)) return;
-        if (count) std::copy_n(original,count,saved.objects.begin());
-        const auto total=dogs::AppendShotExclusions(saved.objects.data(),count,saved.objects.size());
-        if (total==(unsigned)count) return;
-        saved.original=original;
-        saved.count=count;
-        saved.mode=game::at<int>(coll,kShotExcludeMode);
-        SetShotExclusions(saved.objects.data(),(int)total,saved.mode);
-        saved.active=true;
-    };
-    Guarded(exclude);
-}
-
-// Compare physical bodies with the first native moving hit and the static
-// impact computed when the shot was created.
-void PhysicsBulletStretch(MmlMidContext *ctx, void *) {
-    if (g_shotExclusions.active) {
-        auto &saved=g_shotExclusions;
-        saved.active=false;
-        SetShotExclusions(saved.original,saved.count,saved.mode);
+int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, void *) {
+    if (!g_cfg.enabled || !g_cfg.bullets) return 0;
+    const V3 from = FromApi(segment->from), axis = FromApi(segment->direction), origin = FromApi(segment->origin);
+    float limit = segment->limit;
+    for (auto &o : g_occupants) {
+        if (!o.rail && !o.wreckModel) continue;
+        const V3 hip = o.body->BodyPos(Ragdoll::B_PELVIS);
+        const V3 nearest = from + axis * std::clamp(Dot(hip - from, axis), 0.f, limit);
+        if (Len(hip - nearest) > 2.0f) continue;
+        V3 contact{};
+        const int part = jolt_ragdoll::ShotPart(o.body.get(), from, axis * limit, &contact);
+        if (part < 0 || jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, origin, contact,
+                jolt_ragdoll::SeatedCar(o.body.get()) != nullptr)) continue;
+        limit = Len(contact - from);
+        *hit = {limit, TransportBody, reinterpret_cast<uintptr_t>(o.model), part};
     }
-    if (!g_cfg.enabled || !g_cfg.bullets) return;
-    auto trace = [&] {
-        void *stack = reinterpret_cast<void *>(ctx->esp);
-        auto *gameObject = reinterpret_cast<void *>(ctx->ebp);
-        auto *begin = game::at<uint8_t *>(gameObject, game::kGameShots);
-        auto *end = game::at<uint8_t *>(gameObject, game::kGameShots + 4);
-        const unsigned index = game::at<unsigned>(stack, 0x38);
-        if (!begin || end <= begin || index >= static_cast<unsigned>((end - begin) / game::kShotSize)) return;
-        auto *shot = begin + index * game::kShotSize;
-        const V3 from = game::at<V3>(stack, 0x40), delta = game::at<V3>(stack, 0x18);
-        const float length = Len(delta), damage = game::at<float>(shot, game::kShotDamage);
-        if (!(length > 0.0001f && damage > 0)) return;
-        const V3 axis = delta * (1.f / length);
-        float limit = length;
-        // collRayTest's third argument is its output hit position (ESP+B0 on
-        // return at 5A935C / 5E4CAC). It is valid only for a non-null primitive.
-        if (ctx->eax)
-            limit = std::min(limit, Dot(game::at<V3>(stack, 0xB0) - from, axis));
-        if (game::at<uint8_t>(shot, game::kShotHits))
-            limit = std::min(limit, Dot(game::at<V3>(shot, game::kShotHitPos) - from, axis));
-        if (!(limit > 0)) return;
-        const V3 origin = game::at<V3>(shot, game::kShotFrom);
-        Occupant *target = nullptr;
-        int part = -1;
-        V3 point{};
-        for (auto &o : g_occupants) {
-            if (!o.rail && !o.wreckModel) continue;
-            const V3 hip = o.body->BodyPos(Ragdoll::B_PELVIS);
-            const V3 nearest = from + axis * std::clamp(Dot(hip - from, axis), 0.f, limit);
-            if (Len(hip - nearest) > 2.0f) continue;
+    const auto humanInFront = [&](V3 point) {
+        if (Dot(point - from, axis) <= 0.f) return false;
+        for (const auto &r : g_ragdolls) {
+            if (Len(r->Center() - point) > 2.f) continue;
             V3 contact{};
-            const int segment = jolt_ragdoll::ShotPart(o.body.get(), from, axis * limit, &contact);
-            if (segment < 0 || jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, origin, contact,
-                    jolt_ragdoll::SeatedCar(o.body.get()) != nullptr)) continue;
-            target = &o;
-            limit = Len(contact - from);
-            point = contact;
-            part = segment;
+            if (jolt_ragdoll::ShotPart(r.get(), from, point - from, &contact) >= 0) return true;
         }
-        const auto humanInFront = [&](V3 point) {
-            if (Dot(point-from,axis)<=0.f) return false;
-            for (const auto &r:g_ragdolls) {
-                if (Len(r->Center()-point)>2.f) continue;
-                V3 contact{};
-                if (jolt_ragdoll::ShotPart(r.get(),from,point-from,&contact)>=0) return true;
-            }
-            return false;
-        };
-        dogs::ShotHit dogHit{};
-        const bool hitDog = dogs::TraceShot(from,axis,limit,dogHit) && !humanInFront(dogHit.point);
-        if (hitDog) limit=Len(dogHit.point-from);
-        V3 hatPoint{};
-        uint32_t hatBody=0;
-        const bool hatHit=headwear::Shot(from,axis,limit,&hatPoint,&hatBody) && !humanInFront(hatPoint);
-        if (hatHit) {
-            headwear::BulletImpulse(hatBody,axis,hatPoint,damage);
-            point=hatPoint;
-        } else if (hitDog) {
-            dogs::HitBody(dogHit,axis,damage,game::at<void *>(shot,game::kShotShooter));
-            point=dogHit.point;
-        } else if (target) {
-            const float dv = Kick(target->body.get(), axis, point, damage, part, g_cfg.shot);
-            g_lastBullet = {target->model, point, part, part, dv, g_tick};
-            ++g_corpseHits;
-        } else {
-            return;
-        }
-        // Finish this shot at the resolved contact using TickShoot's ordinary end-of-range
-        // path. Both builds cache the endpoint and squared range on the stack.
-        // A wall or another person farther down the ray must not receive it too.
-        const V3 way = point - origin;
-        game::at<V3>(shot, game::kShotWay) = way;
-        game::at<V3>(shot, game::kShotNow) = point;
-        game::at<void *>(shot, game::kShotPrim) = nullptr;
-        game::at<uint8_t>(shot, game::kShotHits) = 0;
-        game::at<V3>(stack, 0xBC) = point;
-        game::at<float>(stack, 0x14C) = Dot(way, way);
-        ctx->eax = 0;
+        return false;
     };
-    Guarded(trace);
+    dogs::ShotHit dogHit{};
+    if (dogs::TraceShot(from, axis, limit, dogHit) && !humanInFront(dogHit.point)) {
+        limit = Len(dogHit.point - from);
+        *hit = {limit, DogBody, reinterpret_cast<uintptr_t>(dogHit.actor), dogHit.part};
+    }
+    V3 hatPoint{};
+    uint32_t hatBody = 0;
+    if (headwear::Shot(from, axis, limit, &hatPoint, &hatBody) && !humanInFront(hatPoint))
+        *hit = {Len(hatPoint - from), LooseHat, hatBody, 0};
+    return hit->kind != 0;
+}
+
+int ImpactProjectile(const MmlProjectileSegment *segment, const MmlProjectileHit *hit, void *) {
+    const V3 axis = FromApi(segment->direction), point = FromApi(segment->from) + axis * hit->distance;
+    if (hit->kind == LooseHat) {
+        headwear::BulletImpulse(static_cast<uint32_t>(hit->object), axis, point, segment->damage);
+        return 1;
+    }
+    if (hit->kind == DogBody) {
+        dogs::HitBody({reinterpret_cast<void *>(hit->object), hit->part, point}, axis, segment->damage, segment->shooter);
+        return 1;
+    }
+    const auto match = std::find_if(g_occupants.begin(), g_occupants.end(),
+        [&](const Occupant &o) { return reinterpret_cast<uintptr_t>(o.model) == hit->object; });
+    if (match == g_occupants.end()) return 0;
+    const float dv = Kick(match->body.get(), axis, point, segment->damage, hit->part, g_cfg.shot);
+    g_lastBullet = {match->model, point, hit->part, hit->part, dv, g_tick};
+    ++g_corpseHits;
+    return 1;
 }
 
 void TransportDeath(const MmlTransportOccupant &native) {
@@ -3508,18 +3449,8 @@ bool Start() {
     jolt_ragdoll::Init(mod::Log);
     knock::Init(mod::Log);
     Settings();
-    const auto bulletRay=game::Exe().bulletRay;
-    if (!H->hook_mid(M,bulletRay,PhysicsBulletStretch,nullptr))
-        LOG("physics bullet stretch unavailable");
-    else {
-        // 5A9336 / 5E4C86: the instruction after TickShoot sets the shooter's
-        // exclusions, before the moving ray and its unmodified return address.
-        constexpr uint8_t prep[]={0x8d,0x8c,0x24,0xf4,0,0,0,0x6a,0x01};
-        const auto prepAt=bulletRay-0x26;
-        if (memcmp(reinterpret_cast<const void *>(prepAt),prep,sizeof prep)!=0 ||
-            !H->hook_mid(M,prepAt,BeforePhysicsBulletStretch,nullptr))
-            LOG("native dog shot-volume exclusion unavailable");
-    }
+    const MmlProjectileProvider projectiles{sizeof projectiles, QueryProjectile, ImpactProjectile, ProjectileExclusions};
+    if (!H->projectile_trace(M, &projectiles, nullptr)) return false;
     Hooks();
     H->hit_filter(M, HitFilter, nullptr);
     const int mission = H->mission_state();

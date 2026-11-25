@@ -1186,3 +1186,10 @@ The loader owns the road and rail Hit hooks and passes the matched model and sho
 The mod still calculates the physical impulse. Both labs passed the occupant and shot replay.
 The tested pair is installed in Mafia10Fixes with the previous files in
 `mml/backup-transport-shot-49f06f99de384173a9004d87c0c9d8d5/`.
+
+## 2026-11-25 — Moving projectile SDK (0.1.65)
+
+The mod supplies capsule and rigid-body candidates through the loader. Native collision bounds,
+nearest-hit arbitration, projectile termination and scoped dog-volume exclusions are SDK
+operations. The transport and Motel Clark replays passed on 1.0 and 1.2. The tested pair is
+installed in Mafia10Fixes, with backup `mml/backup-projectile-sdk-bfbe731b183f4fe992d2d9f0f6caaa77/`.

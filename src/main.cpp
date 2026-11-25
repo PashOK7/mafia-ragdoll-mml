@@ -117,7 +117,7 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the car interaction SDK");
         return 1;
     }
-    if (!MML_HAS(H, railway_set_passenger) || !H->transport_occupant_flags || !H->railway_carriage_at ||
+    if (!MML_HAS(H, projectile_trace) || !H->projectile_trace || !H->transport_occupant_flags || !H->railway_carriage_at ||
         !H->railway_carriage_frame || !H->railway_cabin_ray || !H->railway_passenger || !H->railway_set_passenger) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the transport and railway SDK");
         return 1;
