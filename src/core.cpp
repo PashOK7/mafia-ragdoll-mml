@@ -1012,6 +1012,7 @@ struct Occupant {
     MmlTransportOccupant native{};
     void *clone{};
     unsigned cloneTick{};
+    uint32_t deathShot{};
     int carriage{};
     bool rail{}, driver{}, sampleDraw{};
     float drawnNeckError = -1;
@@ -1279,13 +1280,6 @@ bool RailMover(const Occupant &o, smoke::Mover &m) {
     return true;
 }
 
-struct TransportShot {
-    void *carrier;
-    void *model = nullptr;
-    bool created = false, hitPerson = false;
-};
-thread_local TransportShot *g_transportShot;
-
 void StartOccupant(Occupant o,const smoke::Mover *railMover=nullptr) {
     if (!g_cfg.enabled || !o.model || !game::Player() || !jolt_ragdoll::Enabled()) return;
     for (const auto &other : g_occupants) if (other.model == o.model) return;
@@ -1317,44 +1311,41 @@ void StartOccupant(Occupant o,const smoke::Mover *railMover=nullptr) {
         return;
     }
     WatchRagdoll(o.body.get());
-    if (g_transportShot && g_transportShot->model == o.model) g_transportShot->created = true;
     LOG("occupant ragdoll at death: %s %s model %p carrier %p carriage %d body %u", o.rail ? "rail" : "traffic",
         o.driver ? "driver" : "passenger", o.model, o.carrier, o.carriage, o.body->serial);
     g_occupants.push_back(std::move(o));
 }
 
-// The transport Hit virtual owns the shot geometry. Its native occupant callback
-// identifies the model behind the glass, including on subsequent hits. Keep the
-// association within one call so another shot, a blast or an adjacent rider cannot inherit it.
-using TransportHitFn = int(__fastcall *)(void *, void *, int, V3 *, V3 *, V3 *, float, void *, int, void *);
-TransportHitFn originalCarHit, originalRailHit;
-void ApplyTransportShot(const TransportShot &shot, const V3 &from, const V3 &dir, float damage) {
+void ApplyTransportShot(const MmlTransportShot &shot) {
+    const V3 from{shot.origin.x, shot.origin.y, shot.origin.z}, dir{shot.direction.x, shot.direction.y, shot.direction.z};
+    if (!g_cfg.enabled || !g_cfg.bullets || shot.human_hit || Len(dir) <= 1e-5f) return;
     const V3 delta = Norm(dir) * 100.f; // native vehicle Hit traces 100 m inside the vehicle
     Ragdoll *target = nullptr;
     V3 point{};
     int part = -1;
     float closest = Len(delta);
     for (auto &o : g_occupants) {
-        if (o.carrier != shot.carrier || (shot.model && o.model != shot.model)) continue;
+        if (o.carrier != shot.carrier || (shot.occupant_model && o.model != shot.occupant_model)) continue;
         if (!jolt_ragdoll::SeatedCar(o.body.get())) continue;
+        const bool created = o.deathShot == shot.id && o.model == shot.occupant_model;
         V3 candidate{};
         const int segment = jolt_ragdoll::ShotPart(o.body.get(), from, delta, &candidate);
         if (segment < 0) {
             // Native skin and the simplified physical segments can differ slightly
             // on the lethal shot. Only that positively identified new victim qualifies.
-            if (!shot.created || o.model != shot.model) continue;
+            if (!created) continue;
             candidate = o.body->ClosestToLine(from, from + delta);
         }
         const float distance = Len(candidate - from);
         if (distance >= closest) continue;
-        if (!shot.created && jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, from, candidate)) continue;
+        if (!created && jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, from, candidate)) continue;
         target = o.body.get();
         point = candidate;
         part = segment;
         closest = distance;
     }
     if (!target) return;
-    const float dv = Kick(target, dir, point, damage, part, g_cfg.shot);
+    const float dv = Kick(target, dir, point, shot.damage, part, g_cfg.shot);
     g_lastBullet = {target->Model(), point, part, part, dv, g_tick};
     ++g_corpseHits;
 }
@@ -1483,31 +1474,6 @@ void PhysicsBulletStretch(MmlMidContext *ctx, void *) {
     Guarded(trace);
 }
 
-int TransportHit(TransportHitFn original, void *carrier, void *edx, int type, V3 *dir, V3 *from, V3 *pos,
-                 float damage, void *attacker, int flags, void *frame) {
-    TransportShot shot{carrier};
-    auto previous = g_transportShot;
-    g_transportShot = type == 0 && dir && from && damage > 0 && g_cfg.enabled && g_cfg.bullets ? &shot : nullptr;
-    V3 start{}, direction{};
-    if (g_transportShot) { start = *from; direction = *dir; }
-    int result;
-    __try {
-        result = original(carrier, edx, type, dir, from, pos, damage, attacker, flags, frame);
-    } __finally {
-        g_transportShot = previous;
-    }
-    if (!shot.hitPerson && Len(direction) > 1e-5f && !g_occupants.empty())
-        ApplyTransportShot(shot, start, direction, damage);
-    return result;
-}
-
-int __fastcall CarHit(void *car, void *edx, int type, V3 *dir, V3 *from, V3 *pos, float damage, void *attacker, int flags, void *frame) {
-    return TransportHit(originalCarHit, car, edx, type, dir, from, pos, damage, attacker, flags, frame);
-}
-int __fastcall RailwayHit(void *rail, void *edx, int type, V3 *dir, V3 *from, V3 *pos, float damage, void *attacker, int flags, void *frame) {
-    return TransportHit(originalRailHit, rail, edx, type, dir, from, pos, damage, attacker, flags, frame);
-}
-
 void TransportDeath(const MmlTransportOccupant &native) {
     auto capture = [&] {
         if (!g_cfg.enabled) return;
@@ -1517,7 +1483,7 @@ void TransportDeath(const MmlTransportOccupant &native) {
         o.model = native.model;
         o.driver = (native.flags & MML_TRANSPORT_OCCUPANT_DRIVER) != 0;
         o.rail = native.kind == MML_TRANSPORT_RAIL;
-        if (g_transportShot && g_transportShot->carrier == o.carrier) g_transportShot->model = o.model;
+        o.deathShot = native.shot_id;
         if (!o.rail) {
             StartOccupant(std::move(o));
             return;
@@ -2878,6 +2844,10 @@ void Hooks() {
 } // namespace
 
 void OnTransportModel(const MmlEvent &event) {
+    if (event.type == MML_EVENT_TRANSPORT_SHOT) {
+        if (event.transport_shot) ApplyTransportShot(*event.transport_shot);
+        return;
+    }
     const auto *occupant = event.transport_occupant;
     if (!occupant) return;
     if (event.type == MML_EVENT_TRAFFIC_DRIVER_CLONE) TrafficDriverCloned(*occupant);
@@ -3156,7 +3126,6 @@ void Rendered() {
 }
 
 void OnHit(const MmlEvent &ev) {
-    if (g_transportShot) g_transportShot->hitPerson = true;
     auto captured = g_beforeHumanHit.extract(ev.actor);
     if (!ev.hit || ev.hit->taken || !ev.actor) return;
     void *human = ev.actor;
@@ -3539,10 +3508,6 @@ bool Start() {
     jolt_ragdoll::Init(mod::Log);
     knock::Init(mod::Log);
     Settings();
-    const bool v10 = game::g_exe == &game::kExe10;
-    const bool carHit = H->hook(M, v10 ? 0x46A670 : 0x423600, reinterpret_cast<void *>(&CarHit), reinterpret_cast<void **>(&originalCarHit));
-    const bool railHit = H->hook(M, v10 ? 0x4E1D90 : 0x490B40, reinterpret_cast<void *>(&RailwayHit), reinterpret_cast<void **>(&originalRailHit));
-    LOG("occupant shot impulses: traffic %d, railway %d", carHit, railHit);
     const auto bulletRay=game::Exe().bulletRay;
     if (!H->hook_mid(M,bulletRay,PhysicsBulletStretch,nullptr))
         LOG("physics bullet stretch unavailable");

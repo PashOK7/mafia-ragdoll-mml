@@ -1179,3 +1179,10 @@ with no direct fixture writes when boarding. The host now propagates the model's
 to the descendant pose caches after the native link changes. Both builds passed all 32 railway
 and Rust SDK checks. The verified pair is installed in Mafia10Fixes with a backup in
 `mml/backup-railway-sdk-a0d3e9cf9ccc44d5ad18706470df2cdb/`.
+
+## 2026-11-25 — Transport shot events (0.1.64)
+
+The loader owns the road and rail Hit hooks and passes the matched model and shot identity.
+The mod still calculates the physical impulse. Both labs passed the occupant and shot replay.
+The tested pair is installed in Mafia10Fixes with the previous files in
+`mml/backup-transport-shot-49f06f99de384173a9004d87c0c9d8d5/`.

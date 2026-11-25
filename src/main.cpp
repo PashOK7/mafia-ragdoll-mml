@@ -61,6 +61,7 @@ void OnEvent(const MmlEvent *ev, void *) {
     case MML_EVENT_PEDESTRIAN_HIT: if (!loading) core::OnHit(*ev); break;
     case MML_EVENT_BULLET_HIT: if (!loading && ev->bullet) dogs::Bullet(*ev->bullet); break;
     case MML_EVENT_TRANSPORT_OCCUPANT_KILL:
+    case MML_EVENT_TRANSPORT_SHOT:
     case MML_EVENT_TRAFFIC_DRIVER_CLONE: core::OnTransportModel(*ev); break;
     case MML_EVENT_ACTOR_DESTROYED: core::OnActorDestroyed(ev->actor); break;
     case MML_EVENT_EXPLOSION: if (ev->explosion && !loading) core::OnExplosion(*ev->explosion); break;
@@ -128,6 +129,7 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         return 1;
     }
     if (!H->subscribe(M, MML_EVENT_TRANSPORT_OCCUPANT_KILL, OnEvent, nullptr) ||
+        !H->subscribe(M, MML_EVENT_TRANSPORT_SHOT, OnEvent, nullptr) ||
         !H->subscribe(M, MML_EVENT_TRAFFIC_DRIVER_CLONE, OnEvent, nullptr)) {
         H->log(M, MML_LOG_ERROR, "the loader could not install transport occupant events");
         return 1;

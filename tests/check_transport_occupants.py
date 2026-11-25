@@ -104,6 +104,22 @@ def check(game):
 
     engine = word(int(game.call('game')['mission'], 16) + 0x24)
     shooter = int(game.call('game')['player'], 16)
+    seq = game.call('events.since', limit=1)['latest']
+    rider = occupants[targets['rail_driver']]
+    carrier = int(rider['carrier'], 16)
+    above = [rider['head'][0], rider['head'][1] + 10, rider['head'][2]]
+    def vector(values):
+        return {'buf': 12, 'hex': struct.pack('<3f', *values).hex()}
+    # Invoke the railway's native response on a segment that misses its occupants.
+    hit_at = 0x490B40 if v12 else 0x4E1D90
+    for _ in range(2):
+        game.call('native.call', at=hex(hit_at), conv='thiscall', this=carrier, ret='int',
+                  args=[0, vector([0, 1, 0]), vector(above), vector(above), float_bits(1), shooter, 0, 0])
+    shots = [event['data'] for event in game.call('events.since', seq=seq, types='TRANSPORT_SHOT')['events']]
+    assert len(shots) == 2 and shots[0]['shot_id'] < shots[1]['shot_id'], shots
+    assert all(s['kind'] == 'rail' and int(s['carrier'], 16) == carrier and not s['human_hit'] and
+               'model' not in s for s in shots), shots
+
     def fire(origin, direction):
         game.call('native.call', at=hex(0x5A84A0 if v12 else 0x5E3DF0), conv='thiscall',
                   this=engine, ret='uint', args=[shooter, *map(float_bits, origin),
