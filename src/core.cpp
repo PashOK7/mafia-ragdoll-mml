@@ -2028,58 +2028,6 @@ Ragdoll *BodyInEntry(void *car, const game::CarSeatSlot &seat, bool acrossCabin 
     return result;
 }
 
-void PassengerDriveChoice(MmlMidContext *ctx, void *) {
-    if (!g_cfg.enabled) return;
-    auto check = [&] {
-        auto *record = reinterpret_cast<void *>(ctx->ecx);
-        constexpr int kEnterAndChangeSides = 2015;
-        if (game::at<uint16_t>(record, 0x28) != 1 ||
-            game::at<int>(record, 0x2C) != kEnterAndChangeSides) return;
-        void *car = game::at<void *>(record, 0x1C);
-        if (!car || game::at<int>(car, game::kActorType) != 4) return;
-        const bool v10 = game::g_exe == &game::kExe10;
-        using SeatOfUseRecord = int(__thiscall *)(void *, void *);
-        const auto seatOf = reinterpret_cast<SeatOfUseRecord>(v10 ? 0x463740 : 0x41C790);
-        if (seatOf(car, record) != 1) return;
-        int count;
-        const auto *slots = game::CarSeats(car, &count);
-        if (count < 2) return;
-        const auto &driver = slots[0];
-        const bool deadOwner = driver.owner && IsDead(driver.owner);
-        if (deadOwner || BodyInEntry(car, driver, true)) {
-            // Continue the search before it appends either this choice or its distance.
-            ctx->eip = v10 ? 0x61C095 : 0x55E2C5;
-        }
-    };
-    Guarded(check);
-}
-
-using UseActorFn = void(__fastcall *)(void *, void *, void *, int, int, int);
-using FinishCarFn = void(__fastcall *)(void *, void *, bool);
-FinishCarFn originalFinishCar;
-using ClimbInCarFn = char(__fastcall *)(void *, void *);
-ClimbInCarFn originalClimbInCar;
-
-char __fastcall ClimbInCar(void *human, void *edx) {
-    bool blocked = false;
-    auto check = [&] {
-        if (!g_cfg.enabled || human != game::Player()) return;
-        void *car = game::at<void *>(human, game::kHumanVehicle);
-        const int seat = game::at<int>(human, game::kHumanSeat);
-        if (!car || seat < 0 || game::at<int>(car, game::kActorType) != 4) return;
-        const int destination = seat ^ 1;
-        int count;
-        const auto *slots = game::CarSeats(car, &count);
-        if (destination >= count || !slots[destination].usable || slots[destination].owner) return;
-        if (const Ragdoll *body = BodyInEntry(car, slots[destination], true)) {
-            blocked = true;
-            LOG("ragdoll %u blocks the in-cabin move from seat %d to %d of %p", body->serial, seat, destination, car);
-        }
-    };
-    Guarded(check);
-    return blocked ? 0 : originalClimbInCar(human, edx);
-}
-
 struct DoorPull {
     void *player = nullptr, *car = nullptr, *victim = nullptr;
     unsigned serial = 0;
@@ -2095,17 +2043,8 @@ struct CarEntry {
     V3 approach, facing;
 };
 CarEntry g_carEntry, g_interruptedEntry;
-constexpr int kEnteringCar = 0x9C; // C_human's native transition target, also used for exit
-
 void EnterCar(const CarEntry &entry) {
-    const auto use = reinterpret_cast<UseActorFn>(game::g_exe == &game::kExe10 ? 0x4A26D0 : 0x582180);
-    use(entry.player, nullptr, entry.car, 1, entry.seat, entry.alternate);
-}
-
-bool CanEnterCar(void *player, void *car, int seat) {
-    using CanEnterFn = bool(__thiscall *)(void *, void *, int, bool);
-    const auto canEnter = reinterpret_cast<CanEnterFn>(game::g_exe == &game::kExe10 ? 0x4A0E10 : 0x5808C0);
-    return canEnter(player, car, seat, true);
+    H->car_entry_resume(M, entry.player, entry.car, entry.seat, entry.alternate);
 }
 
 bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
@@ -2124,7 +2063,7 @@ bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
     }
     const int oldSeat = OwnedSeat(*body, car);
     if (!CanChangeNativeSeat(*body) || (oldSeat < 0 && !CanAcquireNativeSeat(*body)) ||
-        !CanEnterCar(player, car, seat)) {
+        !H->car_entry_can(M, player, car, seat)) {
         LOG("ragdoll %u still blocks seat %d of %p: native pull unavailable", body->serial, seat, car);
         return true;
     }
@@ -2137,11 +2076,9 @@ bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
         LOG("ragdoll %u still blocks seat %d of %p: could not attach for pull", body->serial, seat, car);
         return true;
     }
-    using PullFn = char(__thiscall *)(void *, void *, int);
-    const auto pull = reinterpret_cast<PullFn>(game::g_exe == &game::kExe10 ? 0x4A82E0 : 0x587D70);
     const unsigned serial = body->serial;
     void *actor = body->actor;
-    const bool started = pull(player, car, seat) != 0;
+    const bool started = H->car_pull_occupant(M, player, car, seat) != 0;
     if (Ragdoll *current = Find(actor); current && current->serial == serial) {
         if (started && BeingPulledFromCar(actor)) {
             g_doorPull = {player, car, actor, serial, seat, alternate};
@@ -2154,54 +2091,20 @@ bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
     return true;
 }
 
-void ResolveCarEntry(MmlMidContext *ctx, void *) {
-    if (!g_cfg.enabled || !ctx->eax) return;
-    auto *player = reinterpret_cast<void *>(ctx->ebp);
-    if (player != game::Player()) return;
-    auto *car = reinterpret_cast<void *>(ctx->eax);
-    const int seat = static_cast<int>(ctx->edi);
-    const int alternate = game::at<int>(reinterpret_cast<void *>(ctx->esp), 0x118);
-    if (game::at<void *>(player, kEnteringCar)) {
-        ctx->eip = game::g_exe == &game::kExe10 ? 0x4A3A9F : 0x58354F;
-        return;
-    }
-    g_carEntry = {};
-    bool consumed = false;
-    auto check = [&] {
-        consumed = ClearCarEntry(player, car, seat, alternate);
-        if (!consumed) g_carEntry = {player, car, seat, alternate, game::ActorWorldPos(player),
-                                    game::at<V3>(player, game::kActorFacing)};
-    };
-    if (!Guarded(check)) {
-        consumed = true;
-        LOG("car entry check faulted for seat %d of %p", seat, car);
-    }
-    if (consumed) ctx->eip = game::g_exe == &game::kExe10 ? 0x4A3A9F : 0x58354F;
-}
-
 bool InterruptObstructedEntry(void *human) {
     const CarEntry entry = g_carEntry;
     if (!g_cfg.enabled || !entry.car || entry.player != human || human != game::Player()) return false;
-    void *car = game::at<void *>(human, kEnteringCar);
-    const int seat = game::at<int>(human, game::kHumanSeat);
-    if (entry.car != car || entry.seat != seat || game::at<void *>(human, game::kHumanVehicle)) return false;
+    void *car = entry.car;
+    const int seat = entry.seat;
+    if (!H->car_entry_reserved(M, human, car, seat)) return false;
     int count;
     const auto *slots = game::CarSeats(car, &count);
-    if (seat < 0 || seat >= count || slots[seat].owner != human) return false;
+    if (seat < 0 || seat >= count) return false;
     const Ragdoll *blocker = BodyInEntry(car, slots[seat]);
     if (!blocker) return false;
-    g_carEntry = {};
-    // The native exit finalizer restores on-foot inventory and collisions.
-    // The entry reserved the slot and locked the vehicle before that point.
     const unsigned serial = blocker->serial;
-    game::SetCarSeatOwner(car, nullptr, seat, 0.f);
-    const bool v10 = game::g_exe == &game::kExe10;
-    using LockFn = void(__thiscall *)(void *, bool);
-    reinterpret_cast<LockFn>(v10 ? 0x519650 : 0x4CD600)(&game::at<uint8_t>(car, game::Exe().vehicle), false);
-    originalFinishCar(human, nullptr, false);
-    using StopAnimFn = void(__thiscall *)(void *);
-    reinterpret_cast<StopAnimFn>(v10 ? 0x49D840 : 0x57D2E0)(human);
-    game::at<int>(human, game::kHumanSeat) = -1;
+    if (!H->car_entry_cancel(M, human, car, seat)) return false;
+    g_carEntry = {};
     const MmlVec3 approach{entry.approach.x, entry.approach.y, entry.approach.z};
     const MmlVec3 facing{entry.facing.x, entry.facing.y, entry.facing.z};
     if (H->actor_teleport(M, human, &approach, &facing)) g_interruptedEntry = entry;
@@ -2210,10 +2113,40 @@ bool InterruptObstructedEntry(void *human) {
     return true;
 }
 
-void __fastcall FinishCar(void *human, void *edx, bool enter) {
-    if (enter && InterruptObstructedEntry(human)) return;
-    if (g_carEntry.player == human) g_carEntry = {};
-    originalFinishCar(human, edx, enter);
+int CarInteraction(const MmlCarInteraction *event, void *) {
+    if (!g_cfg.enabled) return 0;
+    void *human = event->human;
+    void *car = event->car;
+    const int seat = event->seat;
+    if (event->phase == MML_CAR_ENTRY_RESOLVED) {
+        if (event->flags & MML_CAR_ENTRY_BUSY) return 1;
+        g_carEntry = {};
+        bool consumed = false;
+        auto check = [&] {
+            consumed = ClearCarEntry(human, car, seat, event->alternate);
+            if (!consumed) g_carEntry = {human, car, seat, event->alternate, game::ActorWorldPos(human),
+                                        game::at<V3>(human, game::kActorFacing)};
+        };
+        if (!Guarded(check)) {
+            LOG("car entry check faulted for seat %d of %p", seat, car);
+            return 1;
+        }
+        return consumed;
+    }
+    if (event->phase == MML_CAR_ENTRY_FINISH || event->phase == MML_CAR_EXIT_FINISH) {
+        if (event->phase == MML_CAR_ENTRY_FINISH && InterruptObstructedEntry(human)) return 1;
+        if (g_carEntry.player == human) g_carEntry = {};
+        return 0;
+    }
+    if (event->phase != MML_CAR_DRIVE_FROM_PASSENGER && event->phase != MML_CAR_SEAT_CHANGE) return 0;
+    int count;
+    const auto *slots = game::CarSeats(car, &count);
+    if (seat < 0 || seat >= count) return 0;
+    if (event->phase == MML_CAR_DRIVE_FROM_PASSENGER && slots[seat].owner && IsDead(slots[seat].owner)) return 1;
+    const Ragdoll *body = BodyInEntry(car, slots[seat], true);
+    if (body && event->phase == MML_CAR_SEAT_CHANGE)
+        LOG("ragdoll %u blocks the in-cabin move from seat %d to %d of %p", body->serial, event->source_seat, seat, car);
+    return body != nullptr;
 }
 
 void ContinueCarEntry(float dt) {
@@ -2255,7 +2188,7 @@ void ContinueCarEntry(float dt) {
         return;
     }
     if (body->carExtraction || BodyInEntry(pending.car, slots[pending.seat]) ||
-        !CanEnterCar(pending.player, pending.car, pending.seat)) return;
+        !H->car_entry_can(M, pending.player, pending.car, pending.seat)) return;
     const DoorPull entry = pending;
     pending = {};
     EnterCar({entry.player, entry.car, entry.seat, entry.alternate});
@@ -3637,7 +3570,11 @@ uint32_t VehicleSupport(void *car, void *) {
     return jolt_world::WheelSupport(car);
 }
 
-void Start() {
+bool Start() {
+    if (!H->car_interaction_hook(M, CarInteraction, nullptr)) {
+        LOG("the loader could not install the car interaction service");
+        return false;
+    }
     headwear::Prepare();
     dogs::Start();
     if (MML_HAS(H, vehicle_support_hook) && H->vehicle_support_hook) {
@@ -3656,20 +3593,6 @@ void Start() {
     const bool carHit = H->hook(M, v10 ? 0x46A670 : 0x423600, reinterpret_cast<void *>(&CarHit), reinterpret_cast<void **>(&originalCarHit));
     const bool railHit = H->hook(M, v10 ? 0x4E1D90 : 0x490B40, reinterpret_cast<void *>(&RailwayHit), reinterpret_cast<void **>(&originalRailHit));
     LOG("occupant death pose capture: traffic %d, railway %d; shot impulses: traffic %d, railway %d", traffic, rail, carHit, railHit);
-    const uintptr_t resolvedCar = v10 ? 0x4A2815 : 0x5822C5;
-    constexpr uint8_t resolvedCarCode[] = {0x8B, 0xF0, 0x85, 0xF6};
-    if (memcmp(reinterpret_cast<const void *>(resolvedCar), resolvedCarCode, sizeof resolvedCarCode) != 0 ||
-        !H->hook_mid(M, resolvedCar, ResolveCarEntry, nullptr))
-        LOG("car entry obstruction check unavailable");
-    if (!H->hook(M, v10 ? 0x491B50 : 0x5716D0, reinterpret_cast<void *>(&FinishCar), reinterpret_cast<void **>(&originalFinishCar)))
-        LOG("car entry completion check unavailable");
-    if (!H->hook(M, v10 ? 0x4A2400 : 0x581EB0, reinterpret_cast<void *>(&ClimbInCar), reinterpret_cast<void **>(&originalClimbInCar)))
-        LOG("car seat change obstruction check unavailable");
-    const uintptr_t choice = v10 ? 0x61C06F : 0x55E29F;
-    constexpr uint8_t appendChoice[] = {0x83, 0xC1, 0x28, 0x51, 0x8B, 0x4D, 0x08};
-    if (memcmp(reinterpret_cast<const void *>(choice), appendChoice, sizeof appendChoice) != 0 ||
-        !H->hook_mid(M, choice, PassengerDriveChoice, nullptr))
-        LOG("passenger door choice filter unavailable");
     const auto bulletRay=game::Exe().bulletRay;
     if (!H->hook_mid(M,bulletRay,PhysicsBulletStretch,nullptr))
         LOG("physics bullet stretch unavailable");
@@ -3687,6 +3610,7 @@ void Start() {
     const int mission = H->mission_state();
     if (g_cfg.enabled && (mission == MML_MISSION_RUNNING || mission == MML_MISSION_PAUSED))
         SafeWatchTramGetUps();
+    return true;
 }
 
 void Stop() {

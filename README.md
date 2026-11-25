@@ -121,7 +121,9 @@ and the time of the fastest change in the IK correction. Older captures retain t
 
 ## Building
 
-Use a MafiaModLoader SDK that declares `camera_provider` and `camera_action_capture`.
+Use a MafiaModLoader SDK that declares the camera provider and car interaction APIs. Ragdoll v0.1.61
+needs a loader with `car_interaction_hook` and the native car entry operations. Pair the updated DLL
+with that loader when upgrading. Ragdoll v0.1.60 supports legacy loaders.
 
 MafiaModLoader's repository beside this one (or `-DMML_ROOT=<its path>`), Visual Studio 2022 with the x86 tools:
 

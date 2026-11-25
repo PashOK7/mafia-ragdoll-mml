@@ -1135,3 +1135,20 @@ restored to the current build after the comparison.
 DLL SHA-256 `C1E855F9F0D9A0141D3407B97D9EE10C0CCFFE7448F1C2E09A656DA00E7D1EDE`
 is installed in Mafia10Fixes. The previous files are in
 `mml/backup-ragcam-provider-40fed64fa80a4e10952900121a17805d/`. The owner copy was closed.
+
+## 2026-11-25 — Shared player car interaction SDK (0.1.61)
+
+The loader supplies the native car choice, initial entry, front seat switch and completion phases.
+Its SDK starts extraction, checks and cancels entry reservations, and resumes native entry. The
+ragdoll's obstruction tests, target choice and constraints remain mod policy. This DLL requires the
+car interaction SDK and reports the missing service when loaded on an earlier host.
+
+Both labs verified the native dead-driver extraction, hiding the occupied driver choice from the
+passenger door, cancellation when a body arrives during entry, and coexistence with a second filter.
+In a separate Falconer passenger extraction replay, the body could settle back into the cabin after
+release. Tommy stayed outside. The old host and ragdoll 0.1.60 reproduced this on both labs.
+
+DLL SHA-256 `56B4C68C55AEC41BFC1A3A9F42FD15926A893207C33769BF7D05C52218EE9C6A`
+is installed in Mafia10Fixes with the matching host and verified on disk. The previous files are in
+`mml/backup-car-interaction-sdk-4fea421dedfa4806b9af34b7dba7f01b/`. Windows refused automated
+startup of that copy with error 740.

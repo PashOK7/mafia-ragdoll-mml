@@ -6,7 +6,7 @@
 
 namespace core {
 
-void Start();                         // (the mod's load) the physics modules, the hooks, the settings
+bool Start();                         // (the mod's load) the physics modules, the hooks, the settings
 void Stop();                          // (its unload) every ragdoll dropped, the world stopped
 void Tick(float dt);                  // MISSION_TICK: after the game's world moved
 void Render();                        // RENDER_BEGIN: the bones written over the game's animation

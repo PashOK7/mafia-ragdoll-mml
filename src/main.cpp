@@ -109,6 +109,11 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "this loader is too old for the ragdolls (no scene_ready: MafiaModLoader of 2026-10-22 or newer)");
         return 1;
     }
+    if (!MML_HAS(H, car_entry_cancel) || !H->car_interaction_hook || !H->car_entry_can ||
+        !H->car_entry_resume || !H->car_pull_occupant || !H->car_entry_reserved || !H->car_entry_cancel) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the car interaction SDK");
+        return 1;
+    }
     // the build's addresses (game_build.h: this module's own copy of the tables)
     uintptr_t ls3d = H->module_base("LS3DF.dll");
     if (!ls3d || !game::Detect(ls3d)) {
@@ -137,7 +142,7 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         {"camera", "the ragdoll camera: following the player's body or not, its orbit, the frames drawn from it"},
     };
     for (auto &c : kCommands) H->command(M, c[0], c[1], Command, const_cast<char *>(c[0]));
-    core::Start();
+    if (!core::Start()) return 1;
     Log("ragdoll: loaded (game %s)", H->game_build());
     return 0;
 }
