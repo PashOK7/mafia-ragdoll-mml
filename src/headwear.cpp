@@ -224,14 +224,12 @@ void show(void *frame, bool on) {
 }
 
 bool IsMountJoint(void *frame) {
-    return game::at<uint32_t>(frame,game::kFrameType)==10;
+    return mod::FrameInfo(frame).type == 10;
 }
 
 void SetMountScale(void *frame,float scale,V3 position) {
-    game::at<V3>(frame,game::kFrameScale)={scale,scale,scale};
-    auto &flags=game::at<uint32_t>(frame,game::kFrameFlags);
-    flags=(flags & ~game::kFlagScaled) | game::kFlagRotValid;
-    H->bone_set(M,frame,nullptr,&position.x);
+    const MmlVec3 scaling{scale,scale,scale};
+    if (H->frame_local_scale(M, frame, &scaling)) H->bone_set(M,frame,nullptr,&position.x);
 }
 
 void RestoreReleasedMount(void *frame,const FallenHat &hat) {
@@ -547,13 +545,12 @@ JPH::Quat JoltRotation(Q rotation) {
 
 void FindMount(Ragdoll &body,V3 torso,float dt) {
     body.headwearChecked=true;
-    void *neck=game::FindChild(body.model,"neck");
+    void *neck=H->frame_find_child(M,body.model,"neck");
     if (!neck) return;
-    std::vector<void *> children;
-    game::EnumFrames(neck,&children);
+    const auto children = mod::FrameChildren(neck);
     for (void *frame:children) {
         if (H->frame_parent(M, frame)!=neck || fallen.contains(frame)) continue;
-        const char *full=game::at<const char *>(frame,game::kFrameName);
+        const char *full=mod::FrameInfo(frame).name;
         if (!full) continue;
         const char *dot=strrchr(full,'.');
         std::string name=hats::lower(dot ? dot+1 : full);
@@ -625,7 +622,7 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     hat.flightAxis=Norm({velocity.x,0,velocity.z},fit.carryAxis());
     hat.flightSamples=32;
     hat.visuals.push_back(prop);
-    game::EnumFramesDeep(prop,&hat.visuals);
+    hat.visuals=mod::FrameChildren(prop,true);
     physicsVisuals.insert(hat.visuals.begin(),hat.visuals.end());
     float visual[16];
     const bool hasPose=H->frame_world(M,prop,visual);
@@ -637,8 +634,8 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
         (drawnRotation*q.Conjugated()).Normalized().GetAxisAngle(axis,angleGap);
     }
     const float velocityGap=Len(F(bi.GetPointVelocity(id,J(jolt_world::ToJolt(position))))-velocity);
-    const auto *neckWorld=game::WorldMatrix(mount.neck);
-    const V3 seated=Translation(neckWorld)+M3::Raw(neckWorld).Apply(mount.restLocal);
+    const auto neckWorld=mod::WorldFrame(mount.neck);
+    const V3 seated=Translation(neckWorld.data())+M3::Raw(neckWorld.data()).Apply(mount.restLocal);
     const float actualLift=Len(position-seated);
     if (IsMountJoint(frame)) {
         // Skinning normalizes the joint matrix's rotation and requires nonzero
@@ -705,10 +702,11 @@ void Advance(Ragdoll &body,float dt) {
     const V3 offset=up*(fit.lift-hat.visibleLift);
     if (Len(offset)>.00001f) {
         WearerFilter others(ownerGroup,false);
-        const auto *neckWorld=game::WorldMatrix(hat.neck);
-        const auto neckBasis=M3::Raw(neckWorld);
+        const auto neckWorld=mod::WorldFrame(hat.neck);
+        if (!neckWorld) return;
+        const auto neckBasis=M3::Raw(neckWorld.data());
         const V3 local=hat.restLocal+neckBasis.Inverse().Apply(up*fit.lift);
-        const V3 target=Translation(neckWorld)+neckBasis.Apply(local);
+        const V3 target=Translation(neckWorld.data())+neckBasis.Apply(local);
         // Move the mounted mesh first. An obstacle clamps opening at the last
         // accepted displacement. The hull and the visual will use this pose.
         if (fit.lift>hat.visibleLift && !ShapeClear(hat.shape,q,target,others)) {

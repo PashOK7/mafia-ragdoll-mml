@@ -165,7 +165,7 @@ uint32_t Identity(const char *name) {
     }
     return hash;
 }
-uint32_t NameOf(const Dog &dog) { return Identity(game::at<const char *>(dog.model,game::kFrameName)); }
+uint32_t NameOf(const Dog &dog) { return Identity(mod::FrameInfo(dog.model).name); }
 
 void ReadHead(const char *file,DogModel &rig) {
     MmlSkinMesh mesh{};
@@ -197,9 +197,9 @@ bool Bind(Dog &d) {
     for (int i=0;i<BoneCount;++i) {
         const int parent=bones[i].parent;
         void *root=parent<0 ? d.model : d.frames[parent];
-        void *frame=game::FindChild(root,bones[i].name);
+        void *frame=mod::H->frame_find_child(mod::M,root,bones[i].name);
         if (!frame || mod::H->frame_parent(mod::M, frame)!=root ||
-            game::at<int>(frame,game::kFrameType)!=(parent<0 ? 1 : 10)) return false;
+            mod::FrameInfo(frame).type!=(parent<0 ? 1u : 10u)) return false;
         d.frames[i]=frame;
     }
     char file[512]{};
@@ -243,8 +243,8 @@ Local LocalPose(void *frame) {
             {pose.scale.x, pose.scale.y, pose.scale.z}};
 }
 Transform WorldPose(void *frame) {
-    const float *m=game::WorldMatrix(frame);
-    return {Position(m),M3::Raw(m)};
+    const auto m=mod::WorldFrame(frame);
+    return {Position(m.data()),M3::Raw(m.data())};
 }
 Pose Capture(const Dog &dog) {
     Pose out;

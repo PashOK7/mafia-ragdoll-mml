@@ -5,7 +5,6 @@
 #include "impact.h"
 #include "mod.h"
 #include "model_skeleton.h"
-#include <windows.h>
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
@@ -20,21 +19,16 @@ namespace {
 
 constexpr float kDeg = 0.0174533f;
 
-using QuatMakeFn = void(__stdcall *)(void *quat, const float *matrix);
-QuatMakeFn QuatMake() {
-    static QuatMakeFn fn = reinterpret_cast<QuatMakeFn>(
-        GetProcAddress(GetModuleHandleA("LS3DF.dll"), "?Make@S_quat@@QAGXABUS_matrix@@@Z"));
-    return fn;
-}
-
-void ReadPose(Ragdoll::PoseSnap *pose) {
+bool ReadPose(Ragdoll::PoseSnap *pose) {
     pose->parent = mod::H->frame_parent(mod::M, pose->frames[19]);
     for (int i = 0; i < 20; ++i) {
-        const float *m = game::WorldMatrix(pose->frames[i]);
-        pose->rot[i] = M3::FromWorld(m);
+        const auto m = mod::WorldFrame(pose->frames[i]);
+        if (!m) return false;
+        pose->rot[i] = M3::FromWorld(m.data());
         pose->org[i] = {m[12], m[13], m[14]};
     }
     Ragdoll::PointsFromPose(pose->rot, pose->org, pose->pts);
+    return true;
 }
 
 // Keep only the small rest skeleton; the SDK releases all parsed meshes immediately after calibration.
@@ -221,7 +215,7 @@ bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string 
                                   "neck", "r_shoulder", "r_arm", "r_elbow", "r_hand", "l_shoulder", "l_arm", "l_elbow", "l_hand"};
     void **f = out->frames;
     for (int i = 0; i < 18; i++) {
-        f[i] = game::FindChild(model, names[i]);
+        f[i] = mod::H->frame_find_child(mod::M, model, names[i]);
         if (!f[i]) { *err = std::string("joint not found: ") + names[i]; return false; }
     }
     enum { RTH, RSH, RFT, LTH, LSH, LFT, B1, B2, B3, NK, RCL, RAR, REL, RHA, LCL, LAR, LEL, LHA };
@@ -234,12 +228,13 @@ bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string 
 
     V3 dir;
     if (dirIn) dir = *dirIn;
-    else { const float *m = game::WorldMatrix(model); dir = {m[8], m[9], m[10]}; }
+    else { const auto m = mod::WorldFrame(model); dir = {m[8], m[9], m[10]}; }
     dir.y = 0;
     V3 fwd = Norm(dir, {0, 0, 1});
     out->fwd = fwd;
-    ReadPose(out);
-    return true;
+    if (ReadPose(out)) return true;
+    *err = "world pose unavailable";
+    return false;
 }
 
 void Ragdoll::PointsFromPose(const M3 *rot, const V3 *org, V3 *pts) {
@@ -294,8 +289,7 @@ bool Ragdoll::SnapshotNow(PoseSnap *out) const {
     fwd = Norm(fwd, initFwd);
     for (int i = 0; i < 20; i++) out->frames[i] = frames[i];
     out->fwd = fwd;
-    ReadPose(out);
-    return true;
+    return ReadPose(out);
 }
 
 // Which skeleton points span each body's capsule (same as in Setup).
@@ -354,7 +348,6 @@ V3 Ragdoll::ClosestToLine(const V3 &a, const V3 &b) const {
 bool Ragdoll::Init(void *key, void *mdl, const PoseSnap &live, std::string *err, const PoseSnap *start) {
     actor = key;
     model = mdl;
-    if (!QuatMake()) { *err = "S_quat::Make not found in LS3DF.dll"; return false; }
     const PoseSnap &ps = start && live.SameBinding(*start) ? *start : live;
     void *const *f = live.frames;
     enum { RTH, RSH, RFT, LTH, LSH, LFT, B1, B2, B3, NK, RCL, RAR, REL, RHA, LCL, LAR, LEL, LHA, PEL, ROOT };
@@ -512,7 +505,6 @@ float Ragdoll::Kick(const V3 &J, const V3 &at, float whole, float radius, float 
 // ------------------------------------------------------------------ output
 
 void Ragdoll::Apply() {
-    QuatMakeFn make = QuatMake();
     // The model root follows the body (under the pelvis, on the lowest point of the body): the game hangs the
     // shadow, visibility culling and its own idea of where the body is on the root, not on the bones.
     {
@@ -523,15 +515,17 @@ void Ragdoll::Apply() {
         void *parent = mod::H->frame_parent(mod::M, rootFrame);
         V3 local = want;
         if (parent) {
-            const float *pw = game::WorldMatrix(parent);
-            local = M3::Raw(pw).Inverse().Apply(want - V3{pw[12], pw[13], pw[14]});
+            const auto pw = mod::WorldFrame(parent);
+            if (!pw) return;
+            local = M3::Raw(pw.data()).Inverse().Apply(want - V3{pw[12], pw[13], pw[14]});
         }
         const float lp[3] = {local.x, local.y, local.z};
         mod::H->bone_set(mod::M, rootFrame, nullptr, lp);
         rootPos = want;
     }
-    const float *rootW = game::WorldMatrix(rootFrame);
-    M3 rootRot = M3::FromWorld(rootW);
+    const auto rootW = mod::WorldFrame(rootFrame);
+    if (!rootW) return;
+    M3 rootRot = M3::FromWorld(rootW.data());
     const V3 rootOrigin{rootW[12], rootW[13], rootW[14]};
     struct AppliedFrame { void *frame; M3 rotation; V3 position; };
     AppliedFrame applied[19];
@@ -549,16 +543,16 @@ void Ragdoll::Apply() {
             parentW = known->rotation;
             parentOrigin = known->position;
         } else if (driveJointPositions && parent && parent != rootFrame) {
-            const float *pw = game::WorldMatrix(parent);
-            parentW = M3::FromWorld(pw);
+            const auto pw = mod::WorldFrame(parent);
+            if (!pw) continue;
+            parentW = M3::FromWorld(pw.data());
             parentOrigin = {pw[12], pw[13], pw[14]};
         }
         M3 local = w * parentW.T();
         float m[16] = {local.r[0].x, local.r[0].y, local.r[0].z, 0, local.r[1].x, local.r[1].y, local.r[1].z, 0,
                        local.r[2].x, local.r[2].y, local.r[2].z, 0, 0, 0, 0, 1};
-        Q q;
-        make(&q, m);
-        const float lq[4] = {q.w, q.x, q.y, q.z};
+        float lq[4];
+        if (!mod::H->frame_quat_from_matrix(mod::M, m, lq)) continue;
         const V3 bodyOffset = bd.x + Rotate(bd.q, l.originLocal);
         V3 localPosition;
         const bool writePosition = driveJointPositions || l.frame == pelvisFrame;
@@ -568,11 +562,11 @@ void Ragdoll::Apply() {
             localPosition = parentW.T().Apply((origin - parentOrigin) + bodyOffset);
         } else if (writePosition) {
             const V3 rel = (origin - rootOrigin) + (bd.x + Rotate(bd.q, pelvisOffset));
-            localPosition = M3::Raw(rootW).Inverse().Apply(rel);
+            localPosition = M3::Raw(rootW.data()).Inverse().Apply(rel);
         }
         mod::H->bone_set(mod::M, l.frame, lq, writePosition ? &localPosition.x : nullptr);
-        const float *wq = &game::at<float>(l.frame, game::kFrameRot);
-        for (int k = 0; k < 4; k++) l.written[k] = wq[k];
+        const auto info = mod::FrameInfo(l.frame);
+        for (int k = 0; k < 4; k++) l.written[k] = info.rotation[k];
         l.wrote = true;
         applied[appliedCount++] = {l.frame, w, origin + bodyOffset};
     }
@@ -595,43 +589,47 @@ void Ragdoll::PhysicalPose(M3 *rot, V3 *org) const {
 }
 
 void Ragdoll::WritePose(void *model, void *const *f, const M3 *rot, const V3 &pelvis) {
-    QuatMakeFn make = QuatMake();
     void *root = f[19];
-    const float *rootW = game::WorldMatrix(root);
-    M3 rootRot = M3::FromWorld(rootW);
+    const auto rootW = mod::WorldFrame(root);
+    if (!rootW) return;
+    M3 rootRot = M3::FromWorld(rootW.data());
+    MmlFramePoseWrite writes[19];
+    float rotations[19][4];
     for (int i = 0; i < 19; i++) {
         void *parent = mod::H->frame_parent(mod::M, f[i]);
         M3 parentW = rootRot;
         bool known = parent == root;
         for (int j = 0; j < 19 && !known; j++) if (f[j] == parent) { parentW = rot[j]; known = true; }
-        if (!known && parent) parentW = M3::FromWorld(game::WorldMatrix(parent));
+        if (!known && parent) {
+            const auto pw = mod::WorldFrame(parent);
+            if (!pw) return;
+            parentW = M3::FromWorld(pw.data());
+        }
         M3 local = rot[i] * parentW.T();
         float m[16] = {local.r[0].x, local.r[0].y, local.r[0].z, 0, local.r[1].x, local.r[1].y, local.r[1].z, 0,
                        local.r[2].x, local.r[2].y, local.r[2].z, 0, 0, 0, 0, 1};
-        Q q;
-        make(&q, m);
-        const float rotation[] = {q.w, q.x, q.y, q.z};
-        mod::H->frame_local_write(mod::M, f[i], nullptr, rotation);
+        if (!mod::H->frame_quat_from_matrix(mod::M, m, rotations[i])) return;
+        writes[i] = {f[i], nullptr, rotations[i]};
     }
-    const V3 local = M3::Raw(rootW).Inverse().Apply(pelvis - V3{rootW[12], rootW[13], rootW[14]});
+    const V3 local = M3::Raw(rootW.data()).Inverse().Apply(pelvis - V3{rootW[12], rootW[13], rootW[14]});
     const MmlVec3 position{local.x, local.y, local.z};
-    mod::H->frame_local_write(mod::M, f[18], &position, nullptr);
-    mod::H->frame_refresh(mod::M, model, 0);
+    writes[18].position = &position;
+    mod::H->frame_pose_batch(mod::M, model, writes, static_cast<int>(std::size(writes)));
 }
 
 void Ragdoll::PlaceFrame(void *frame, const M3 &rot, const V3 &pos) {
     M3 local = rot;
     V3 p = pos;
     if (void *parent = mod::H->frame_parent(mod::M, frame)) {
-        const float *pw = game::WorldMatrix(parent);
-        local = rot * M3::FromWorld(pw).T();
-        p = M3::Raw(pw).Inverse().Apply(pos - V3{pw[12], pw[13], pw[14]});
+        const auto pw = mod::WorldFrame(parent);
+        if (!pw) return;
+        local = rot * M3::FromWorld(pw.data()).T();
+        p = M3::Raw(pw.data()).Inverse().Apply(pos - V3{pw[12], pw[13], pw[14]});
     }
     float m[16] = {local.r[0].x, local.r[0].y, local.r[0].z, 0, local.r[1].x, local.r[1].y, local.r[1].z, 0,
                    local.r[2].x, local.r[2].y, local.r[2].z, 0, 0, 0, 0, 1};
-    Q q;
-    QuatMake()(&q, m);
-    const float rotation[] = {q.w, q.x, q.y, q.z};
+    float rotation[4];
+    if (!mod::H->frame_quat_from_matrix(mod::M, m, rotation)) return;
     const MmlVec3 position{p.x, p.y, p.z};
     mod::H->frame_local_write(mod::M, frame, &position, rotation);
 }
@@ -668,12 +666,12 @@ std::string Ragdoll::BoneCheck() const {
     for (size_t i = 0; i < bones.size(); i++) {
         const BoneLink &l = bones[i];
         const Body &bd = body[l.bodyIdx];
-        const float *m = game::WorldMatrix(l.frame);
+        const auto m = mod::WorldFrame(l.frame);
         V3 actual{m[12], m[13], m[14]};
         V3 expect = bd.x + Rotate(bd.q, l.originLocal) + origin;
         M3 rows{{Rotate(bd.q, {1, 0, 0}), Rotate(bd.q, {0, 1, 0}), Rotate(bd.q, {0, 0, 1})}};
         M3 want = l.offset * rows;
-        M3 got = M3::FromWorld(m);
+        M3 got = M3::FromWorld(m.data());
         float worst = 0;
         for (int k = 0; k < 3; k++) worst = std::max(worst, std::acos(Clamp(Dot(Norm(want.r[k]), got.r[k]), -1, 1)) / kDeg);
         snprintf(buf, sizeof buf, "%s\"%s\":[%.1f,%.1f]", i ? "," : "", l.name, Len(actual - expect) * 100.0f, worst);
@@ -688,7 +686,8 @@ float Ragdoll::Overwritten(const char **bone) const {
     *bone = "";
     for (auto &l : bones) {
         if (!l.wrote) continue;
-        const float *q = &game::at<float>(l.frame, game::kFrameRot);
+        const auto info = mod::FrameInfo(l.frame);
+        const auto &q = info.rotation;
         float d = std::fabs(q[0] * l.written[0] + q[1] * l.written[1] + q[2] * l.written[2] + q[3] * l.written[3]);
         float deg = 2.0f * std::acos(Clamp(d, 0, 1)) / kDeg;
         if (deg > worst) { worst = deg; *bone = l.name; }
@@ -698,8 +697,8 @@ float Ragdoll::Overwritten(const char **bone) const {
 
 void Ragdoll::Probe(V3 *phys, V3 *drawn, V3 *root) const {
     *phys = origin + body[B_PELVIS].x;
-    const float *m = game::WorldMatrix(pelvisFrame);
+    const auto m = mod::WorldFrame(pelvisFrame);
     *drawn = {m[12], m[13], m[14]};
-    const float *r = game::WorldMatrix(rootFrame);
+    const auto r = mod::WorldFrame(rootFrame);
     *root = {r[12], r[13], r[14]};
 }

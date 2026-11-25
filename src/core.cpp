@@ -209,7 +209,7 @@ bool IsDead(void *key) { return IsPed(key) ? game::at<float>(key, kPedHealth) <=
 std::unordered_map<void *, bool> g_isHuman;
 bool HumanCheck(void *actor) {
     void *f = game::at<void *>(actor, game::kActorFrame);
-    return f && game::FindChild(f, "r_thigh") && game::FindChild(f, "l_hand");
+    return f && H->frame_find_child(M, f, "r_thigh") && H->frame_find_child(M, f, "l_hand");
 }
 bool IsHuman(void *actor) {
     if (g_isHuman.count(actor)) return true;
@@ -447,14 +447,14 @@ void TracePedestrian(CarHandover &entry, TrajectoryStage stage, uint64_t now) {
     bool valid = false;
     auto read = [&] {
         if (ModelOf(entry.actor) != entry.model || !game::at<uint8_t>(entry.actor, kPedActive)) return;
-        const float *root = game::WorldMatrix(entry.model);
+        const auto root = WorldFrame(entry.model);
         if (!root) return;
         sample.element = game::at<V3>(entry.actor, kPedPos);
         sample.root = {root[12], root[13], root[14]};
         sample.health = game::at<float>(entry.actor, kPedHealth);
         sample.animation = game::at<int>(entry.actor, kPedAnimation);
         if (entry.pelvisFrame) {
-            if (const float *pelvis = game::WorldMatrix(entry.pelvisFrame)) {
+            if (const auto pelvis = WorldFrame(entry.pelvisFrame)) {
                 sample.pelvis = {pelvis[12], pelvis[13], pelvis[14]};
                 sample.hasPelvis = FinitePoint(sample.pelvis);
             }
@@ -681,12 +681,12 @@ struct Cabin {
         return frame != nullptr;
     }
     V3 Local(V3 world) const {
-        const float *m = game::WorldMatrix(frame);
-        return M3::Raw(m).Inverse().Apply(world - V3{m[12], m[13], m[14]});
+        const auto m = WorldFrame(frame);
+        return M3::Raw(m.data()).Inverse().Apply(world - V3{m[12], m[13], m[14]});
     }
     V3 World(V3 local) const {
-        const float *m = game::WorldMatrix(frame);
-        return M3::Raw(m).Apply(local) + V3{m[12], m[13], m[14]};
+        const auto m = WorldFrame(frame);
+        return M3::Raw(m.data()).Apply(local) + V3{m[12], m[13], m[14]};
     }
     bool Floor(V3 from, float depth, float *height) const {
         const MmlVec3 start{from.x, from.y, from.z}, end{from.x, from.y - depth, from.z};
@@ -708,7 +708,7 @@ HumanMotion ReadHumanMotion(void *human, int state, V3 point) {
     if (void *tram = H->railway_passenger(M, human, &carriage)) {
         Cabin cabin{};
         if (cabin.Open(tram, carriage)) {
-            const V3 forward = M3::FromWorld(game::WorldMatrix(cabin.frame)).r[2];
+            const V3 forward = M3::FromWorld(WorldFrame(cabin.frame).data()).r[2];
             if (std::isfinite(cabin.speed)) v += forward * cabin.speed;
         }
         return {FinitePoint(v) ? v : V3{}, "railway"};
@@ -785,7 +785,7 @@ bool WatchPassenger(void *h, RailPassenger *known) {
     if (known && (known->tram != tram || known->car != car)) return false;
     Cabin cabin{};
     void *model = game::at<void *>(h, game::kActorFrame);
-    if (!model || !cabin.Open(tram, car) || game::at<void *>(model, game::kFrameParent) != cabin.frame) return false;
+    if (!model || !cabin.Open(tram, car) || H->frame_parent(M, model) != cabin.frame) return false;
     // Native boarding, exits, stationary passengers and an upward jump keep their owner.
     if (game::at<int>(h, game::Exe().humanState) != game::kHumanStateAir ||
         game::at<float>(h, game::kHumanFallSpeed) <= 0) return true;
@@ -893,7 +893,7 @@ void TrackCars(float dt) {
     for (void *a : all) {
         void *m = game::at<void *>(a, game::kActorFrame);
         if (!m) continue;
-        const float *w = game::WorldMatrix(m);
+        const auto w = WorldFrame(m);
         V3 p{w[12], w[13], w[14]};
         float speed = game::at<uint32_t>(a, game::kActorType) == 4 ?
             Len(game::at<V3>(static_cast<uint8_t *>(a) + game::Exe().vehicle, game::Exe().vehVelocity)) : 0.0f;
@@ -910,7 +910,7 @@ void TrackCars(float dt) {
                 int animation = -1;
                 for (const MmlPedestrian &ped : g_pedList) {
                     if (!ped.model || !ped.spawned) continue;
-                    const float *w = game::WorldMatrix(ped.model);
+                    const auto w = WorldFrame(ped.model);
                     V3 at{w[12],w[13],w[14]};
                     V3 stored = game::at<V3>(ped.element, kPedPos);
                     float d = std::min(Len(at - p), Len(stored - p));
@@ -1047,8 +1047,9 @@ void SampleRailway(float dt) {
         const V3 pelvis = o.body->BodyPos(Ragdoll::B_PELVIS);
         jolt_world::RailwayStep step;
         if (!jolt_world::RailwaySample(o.frame, o.body.get(), pelvis, &step)) continue;
-        const float *matrix = game::WorldMatrix(o.frame);
-        const M3 inverse = M3::FromWorld(matrix).T();
+        const auto matrix = WorldFrame(o.frame);
+        if (!matrix) continue;
+        const M3 inverse = M3::FromWorld(matrix.data()).T();
         const V3 origin{matrix[12],matrix[13],matrix[14]};
         const V3 head = o.body->BodyPos(Ragdoll::B_HEAD);
         const bool shot = g_lastBullet.actor == o.model && g_tick-g_lastBullet.tick <= 1;
@@ -1111,9 +1112,10 @@ void RestoreRailPose(Occupant &o) {
     o.posedForDraw=false;
     if (g_freed.count(o.model) || o.body->UsesAny(g_freed)) return;
     void *const *frames=o.body->Frames();
+    MmlFramePoseWrite writes[20];
     for (int i=0;i<20;++i)
-        H->frame_local_write(M, frames[i], &o.nativePose[i].pos, o.nativePose[i].rotation);
-    H->frame_refresh(M, o.model, 0);
+        writes[i] = {frames[i], &o.nativePose[i].pos, o.nativePose[i].rotation};
+    H->frame_pose_batch(M, o.model, writes, static_cast<int>(std::size(writes)));
 }
 // Trailing carriages have separate model frames outside the railway actor. Keep
 // their visual triangles in node space and refit moved or hidden parts (doors).
@@ -1216,8 +1218,9 @@ bool RailMover(const Occupant &o, smoke::Mover &m) {
         // The driver's car is an actor. Share the same posed visual mesh as on-foot ragdolls.
         if (!vehicles::MoverOf(o.carrier, &m)) return false;
     } else {
-        const float *w = game::WorldMatrix(o.frame);
-        M3 axes = M3::FromWorld(w);
+        const auto w = WorldFrame(o.frame);
+        if (!w) return false;
+        M3 axes = M3::FromWorld(w.data());
         axes.Orthonormalize();
         const M3 inverse = axes.T();
         m.c = {w[12], w[13], w[14]};
@@ -1228,15 +1231,16 @@ bool RailMover(const Occupant &o, smoke::Mover &m) {
         if (now >= mesh.refresh) {
             bool changed = false;
             for (auto &part : mesh.parts) {
-                void *visual = game::FindChild(o.frame, part.name.c_str());
+                void *visual = H->frame_find_child(M, o.frame, part.name.c_str());
                 bool visible = visual != nullptr;
-                for (void *f = visual; f && f != o.frame && visible; f = game::at<void *>(f, game::kFrameParent))
-                    visible = (game::at<unsigned>(f, game::kFrameFlags) & 1) != 0;
+                for (void *f = visual; f && f != o.frame && visible; f = H->frame_parent(M, f))
+                    visible = H->frame_is_on(M, f) == 1;
+                const auto pw = visible ? WorldFrame(visual) : FrameMatrix{};
+                visible = visible && static_cast<bool>(pw);
                 changed |= visible != part.visible;
                 if (visible) {
-                    const float *pw = game::WorldMatrix(visual);
                     V3 origin = inverse.Apply(V3{pw[12], pw[13], pw[14]} - m.c);
-                    M3 basis = M3::Raw(pw) * inverse;
+                    M3 basis = M3::Raw(pw.data()) * inverse;
                     bool moved = !part.visible || Len(origin - part.origin) > .003f;
                     for (int j=0; j<3; ++j) moved |= Len(basis.r[j] - part.axes.r[j]) > .003f;
                     if (moved) { part.origin = origin; part.axes = basis; changed = true; }
@@ -2139,7 +2143,7 @@ void TrackPoses(float dt) {
         if (!ped && !IsHuman(h)) continue;
         uint8_t alive = !IsDead(h);
         V3 pos;
-        if (ped) { const float *m = game::WorldMatrix(ModelOf(h)); pos = {m[12], m[13], m[14]}; }
+        if (ped) { const auto m = WorldFrame(ModelOf(h)); if (!m) continue; pos = {m[12], m[13], m[14]}; }
         else pos = game::ActorWorldPos(h);   // (a driver's actor position is in his car's frame)
         V3 d = pos - pp;
         if (h != pl && Dot(d, d) > r2) continue;
@@ -2657,6 +2661,11 @@ struct {
     float age{}, duration{};
 } g_lastAttached;
 
+Q StoredRotation(void *frame) {
+    const auto info = FrameInfo(frame);
+    return {info.rotation[0], info.rotation[1], info.rotation[2], info.rotation[3]};
+}
+
 void RestorePullArms() {
     const auto saved = g_pullArms;
     g_pullArms = {};
@@ -2665,7 +2674,7 @@ void RestorePullArms() {
     if (!player || ModelOf(player) != saved.model) return;
     for (size_t i = 0; i < std::size(saved.bones); ++i) {
         if (!saved.frame[i] || g_freed.count(saved.frame[i])) continue;
-        const Q current = game::at<Q>(saved.frame[i], game::kFrameRot);
+        const Q current = StoredRotation(saved.frame[i]);
         // A skipped world-draw callback can leave a newer native animation here.
         if (memcmp(&current, &saved.applied[i], sizeof current) == 0)
             H->bone_set(M, saved.frame[i], &saved.local[i].w, nullptr);
@@ -2674,9 +2683,9 @@ void RestorePullArms() {
 
 void SetPullQuaternion(int slot, void *frame, const Q &q) {
     g_pullArms.frame[slot] = frame;
-    g_pullArms.local[slot] = game::at<Q>(frame, game::kFrameRot);
+    g_pullArms.local[slot] = StoredRotation(frame);
     H->bone_set(M, frame, &q.w, nullptr);
-    g_pullArms.applied[slot] = game::at<Q>(frame, game::kFrameRot);
+    g_pullArms.applied[slot] = StoredRotation(frame);
 }
 
 void SetPullRotation(int slot, void *frame, const M3 &local) {
@@ -2715,7 +2724,7 @@ void PosePullArms(const Ragdoll *driver) {
             float base[16], held[16], now[16];
             QuatMatrix(last.local[i],base);
             QuatMatrix(last.applied[i],held);
-            QuatMatrix(game::at<Q>(frame,game::kFrameRot),now);
+            QuatMatrix(StoredRotation(frame),now);
             const Q delta = QuatOf(M3::Raw(base).T()*M3::Raw(held));
             const float t = delta.w < 0 ? -weight : weight;
             Q q{1-weight+t*delta.w,t*delta.x,t*delta.y,t*delta.z};
@@ -2733,11 +2742,11 @@ void PosePullArms(const Ragdoll *driver) {
     float offset = 0;
     M3 parentWorld[2];
     for (int i = 0; i < 2; ++i) {
-        void *parent = game::at<void *>(pose.frames[i ? 10 : 14], game::kFrameParent);
-        parentWorld[i] = M3::FromWorld(game::WorldMatrix(parent));
+        void *parent = H->frame_parent(M, pose.frames[i ? 10 : 14]);
+        parentWorld[i] = M3::FromWorld(WorldFrame(parent).data());
     }
-    void *spineParent = game::at<void *>(pose.frames[6], game::kFrameParent);
-    SetPullRotation(4, pose.frames[6], pose.rot[6] * lean * M3::FromWorld(game::WorldMatrix(spineParent)).T());
+    void *spineParent = H->frame_parent(M, pose.frames[6]);
+    SetPullRotation(4, pose.frames[6], pose.rot[6] * lean * M3::FromWorld(WorldFrame(spineParent).data()).T());
     for (int i = 0; i < 2; ++i) {
         const int arm = i == 0 ? 15 : 11; // upper arm, elbow and wrist in PoseSnap
         const V3 clav = plan.clav[i], pivot = plan.pivot;
@@ -2850,7 +2859,8 @@ void Rendered() {
             M3 rotations[19];
             V3 origins[19];
             o.body->PhysicalPose(rotations, origins);
-            const float *w = game::WorldMatrix(o.body->Frames()[9]);
+            const auto w = WorldFrame(o.body->Frames()[9]);
+            if (!w) return;
             o.drawnNeckError = Len(origins[9] - V3{w[12], w[13], w[14]});
         };
         Guarded(read);
@@ -2928,7 +2938,7 @@ void OnHit(const MmlEvent &ev) {
             entry->hitVelocity = dir;
             auto readCar = [&] {
                 void *frame = attacker ? game::at<void *>(attacker, game::kActorFrame) : nullptr;
-                const float *matrix = frame ? game::WorldMatrix(frame) : nullptr;
+                const auto matrix = WorldFrame(frame);
                 if (!matrix) return;
                 entry->carRight = {matrix[0], matrix[1], matrix[2]};
                 entry->carForward = {matrix[8], matrix[9], matrix[10]};

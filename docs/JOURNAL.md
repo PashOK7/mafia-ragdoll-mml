@@ -1219,3 +1219,9 @@ transport shot replays. The installed pair and prior files were verified in Mafi
 The mod reads the host's native seat snapshot and delegates dead-occupant attachment,
 relocation and exit. The live driver extraction and passenger menu checks passed on
 both builds. The verified pair is installed in Mafia10Fixes.
+
+## 2026-11-25 — Frame tree and pose batches (0.1.70)
+
+Live frame metadata, lookups, hierarchy and transforms in the posing, headwear,
+scenery and vehicle code now use the shared SDK. Both labs passed 86 checks across
+the frame, joint, railway and car extraction fixtures.

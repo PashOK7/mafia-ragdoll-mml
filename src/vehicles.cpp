@@ -56,9 +56,9 @@ template <class F> bool Guarded(F &f) {
 bool CarPose(void *car, V3 *t, V3 ax[3]) {
     void *frame = game::at<void *>(car, game::kActorFrame);
     if (!frame) return false;
-    const float *m = game::WorldMatrix(frame);
+    const auto m = WorldFrame(frame);
     if (!m) return false;
-    M3 r = M3::FromWorld(m);
+    M3 r = M3::FromWorld(m.data());
     r.Orthonormalize();
     for (int i = 0; i < 3; i++) ax[i] = r.r[i];
     *t = {m[12], m[13], m[14]};
@@ -66,9 +66,8 @@ bool CarPose(void *car, V3 *t, V3 ax[3]) {
 }
 
 bool IsWheelFrame(void *frame) {
-    const char *n = nullptr;
-    auto f = [&] { n = game::at<char *>(frame, game::kFrameName); };
-    if (!Guarded(f) || !n) return false;
+    const char *n = FrameInfo(frame).name;
+    if (!n) return false;
     const char *dot = strrchr(n, '.');
     const char *s = dot ? dot + 1 : n;
     return (s[0] == 'W' || s[0] == 'w') && (s[1] == 'H' || s[1] == 'h') && (s[2] == 'L' || s[2] == 'l' || s[2] == 'R' || s[2] == 'r') &&
@@ -76,7 +75,7 @@ bool IsWheelFrame(void *frame) {
 }
 
 bool IsDoorFrame(void *frame) {
-    const char *name = game::at<char *>(frame, game::kFrameName);
+    const char *name = FrameInfo(frame).name;
     if (!name) return false;
     const char *dot = strrchr(name, '.');
     const char *part = dot ? dot + 1 : name;
@@ -89,7 +88,7 @@ bool DoorPoseChanged(const CarBody &body, V3 origin, const V3 *axes) {
     auto read = [&] {
         for (const auto &piece : body.poses) {
             if (!piece.door) continue;
-            const float *w = game::WorldMatrix(piece.visual);
+            const auto w = WorldFrame(piece.visual);
             changed = !w || Len(local(V3{w[12], w[13], w[14]} - origin) - piece.origin) > .005f;
             for (int j = 0; w && j < 3 && !changed; ++j)
                 changed = Len(local({w[j * 4], w[j * 4 + 1], w[j * 4 + 2]}) - piece.axes[j]) > .005f;
@@ -322,7 +321,7 @@ std::string TriangleVisual(void *car, unsigned version, unsigned triangle) {
         if (vertex < piece.first || vertex >= piece.first + piece.count) continue;
         std::string name;
         auto read = [&] {
-            const char *s = game::at<char *>(piece.visual, game::kFrameName);
+            const char *s = FrameInfo(piece.visual).name;
             if (s) name.assign(s, strnlen(s, 160));
         };
         Guarded(read);

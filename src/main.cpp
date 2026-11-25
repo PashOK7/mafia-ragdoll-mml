@@ -125,6 +125,11 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         return 1;
     }
     // the build's addresses (game_build.h: this module's own copy of the tables)
+    if (!MML_HAS(H, frame_pose_batch) || !H->frame_info || !H->frame_find_child || !H->frame_children ||
+        !H->frame_local_scale || !H->frame_quat_from_matrix || !H->frame_pose_batch) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the frame tree and pose batch SDK");
+        return 1;
+    }
     if (!MML_HAS(H, actor_sync_frame_position) || !H->road_car_flags || !H->road_seats || !H->road_seat_of ||
         !H->road_seat_attach || !H->road_seat_move || !H->road_seat_detach || !H->actor_sync_frame_position) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the road seat SDK");

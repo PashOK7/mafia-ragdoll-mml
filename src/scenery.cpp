@@ -231,7 +231,7 @@ void Tick(std::span<void *const> railwayCabins) {
         if (railwayCabins.empty()) return false;
         // A trailing carriage has its own root in the scene. Its visuals
         // can still be in the stationary cache when the cabin moves away.
-        for (void *frame=p.visual; frame; frame=game::at<void *>(frame,game::kFrameParent))
+        for (void *frame=p.visual; frame; frame=H->frame_parent(M,frame))
             if (std::ranges::find(railwayCabins,frame)!=railwayCabins.end()) return true;
         return false;
     });
@@ -274,7 +274,7 @@ void Tick(std::span<void *const> railwayCabins) {
         sp.ax[2] = r.r[2];
         sp.pos = &sh->pos;
         sp.tris = &sh->tris;
-        sp.name = game::at<const char *>(p.visual,game::kFrameName);
+        sp.name = FrameInfo(p.visual).name;
         g_pieces.push_back(sp);
     }
     bool covered = false;
