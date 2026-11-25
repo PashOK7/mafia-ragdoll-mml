@@ -160,8 +160,12 @@ def check(game):
         player = game.player()['actor']
         assert not dog['active']
         health = read(int(actor, 16) + 0xD0, 'f')
+        seq = game.latest()
         native(hit_at, actor, 0, vector(1, 0, 0), vector(*dog['centre']), 0, {'float': 2}, player, 0, 0)
         assert read(int(actor, 16) + 0xD0, 'f') == health - 2
+        events = game.call('events.since', seq=seq, types='DOG_HIT')['events']
+        assert any(e['data']['actor'] == actor and e['data']['health_before'] == health and
+                   e['data']['health_after'] == health - 2 for e in events), events
         assert not tracked()['active']
 
         native(hit_at, actor, 0, vector(1, 0, 0), vector(*dog['centre']), 0, {'float': 20}, player, 0, 0)

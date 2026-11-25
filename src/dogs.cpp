@@ -6,7 +6,6 @@
 #include <vector>
 #include "dogs.h"
 #include "fmt.h"
-#include "mml/game/effects.h"
 #include "game.h"
 #include "impact.h"
 #include "jolt_world.h"
@@ -26,7 +25,6 @@
 
 namespace dogs {
 namespace {
-constexpr int kDog = 0x15, kHealth = 0xd0, kState = 0xb4, kDead = 0x0f;
 constexpr float kRecoveryTime=.58f;
 constexpr float kLiveHitImpulsePerDamage=.053f;
 constexpr float kBulletImpulsePerDamage=.477f, kBulletImpulsePerStep=54.f;
@@ -128,11 +126,13 @@ std::unordered_map<std::string,DogModel> rigs;
 std::vector<SavedDog> pendingRestore;
 unsigned tick;
 JPH::CollisionGroup::GroupID nextGroup = 0x40000000u;
-using DogAIFn=void (__fastcall *)(void *,void *,unsigned);
-using DogHitFn=char (__fastcall *)(void *,void *,int,V3 *,V3 *,V3 *,float,void *,int,void *);
-DogAIFn nativeAI;
-DogHitFn nativeHit;
 bool knockdownAvailable;
+bool NativeDog(void *actor, MmlDogState &state) {
+    state.size = sizeof state;
+    return mod::H->dog_state(mod::M, actor, &state) != 0;
+}
+V3 Vec(MmlVec3 v) { return {v.x, v.y, v.z}; }
+MmlVec3 Api(V3 v) { return {v.x, v.y, v.z}; }
 
 JPH::Vec3 Vec(V3 v) { return {v.x,v.y,v.z}; }
 V3 Vec(JPH::Vec3Arg v) { return {v.GetX(),v.GetY(),v.GetZ()}; }
@@ -145,30 +145,16 @@ M3 Rotation(JPH::QuatArg q) {
     return {{Vec(q*JPH::Vec3::sAxisX()),Vec(q*JPH::Vec3::sAxisY()),Vec(q*JPH::Vec3::sAxisZ())}};
 }
 bool Dead(void *actor) {
-    return game::at<float>(actor,kHealth)<=0.f;
+    MmlDogState state{};
+    return NativeDog(actor, state) && state.health <= 0.f;
 }
 
-void __fastcall DogAI(void *actor,void *edx,unsigned elapsed) {
-    const auto it=tracked.find(actor);
+int HoldDogAI(const MmlDogState *state, uint32_t, void *) {
+    const auto it = tracked.find(state->actor);
     // A live body holds native locomotion. A dead one lets the real death
     // clip complete and unregister its volumes, while stale path states stay held.
-    if (it==tracked.end() || !it->second.body || game::at<int>(actor,kState)==kDead ||
-        game::at<void *>(actor,game::kActorFrame)!=it->second.model)
-        nativeAI(actor,edx,elapsed);
-}
-
-char __fastcall DogHit(void *actor,void *edx,int type,V3 *direction,V3 *at,V3 *hit,float damage,
-                       void *shooter,int flags,void *frame) {
-    const float before=game::at<float>(actor,kHealth);
-    const char result=nativeHit(actor,edx,type,direction,at,hit,damage,shooter,flags,frame);
-    const auto it=tracked.find(actor);
-    if (it==tracked.end() || !it->second.captured || it->second.body || !knockdownAvailable) return result;
-    auto &dog=it->second;
-    const float remaining=game::at<float>(actor,kHealth);
-    if ((type==0 || type==2) && remaining>0.f && before-remaining>=15.f) dog.knockTime=.35f;
-    if (type==0 && direction && at && before>remaining && dog.shot.remaining<=0.f)
-        dog.shot={*at,Norm(*direction),before-remaining,.25f};
-    return result;
+    return it != tracked.end() && it->second.body && state->model == it->second.model &&
+           !(state->flags & MML_DOG_DEATH_ANIMATION);
 }
 uint32_t Identity(const char *name) {
     if (!name || !*name) return 0;
@@ -551,9 +537,11 @@ bool Valid(const SavedDog &saved) {
     return true;
 }
 auto SavedFor(void *actor,const Dog &dog) {
-    const V3 position=game::at<V3>(actor,game::kActorPos);
+    MmlDogState state{};
+    if (!NativeDog(actor, state)) return pendingRestore.end();
+    const V3 position = Vec(state.local_pos);
     const uint32_t name=NameOf(dog);
-    const bool living=!Dead(actor);
+    const bool living = state.health > 0.f;
     auto found=pendingRestore.end();
     for (auto it=pendingRestore.begin();it!=pendingRestore.end();++it) {
         if (it->model!=dog.modelTag || it->name!=name || (it->living!=0)!=living ||
@@ -690,14 +678,10 @@ void BeginRecovery(void *actor,Dog &dog) {
     const V3 position=game::ToParentPoint(dog.model,world);
     const V3 chest=jolt_world::ToWorld(Vec(jolt_world::Bodies().GetPosition(dog.body->GetBodyID(1))));
     const V3 towardsChest=game::ToParentPoint(dog.model,chest)-game::ToParentPoint(dog.model,centre);
-    const V3 forward=Norm({towardsChest.x,0,towardsChest.z},game::at<V3>(actor,game::kActorFacing));
-    const V3 up{0,1,0};
-    game::at<V3>(actor,game::kActorPos)=position;
-    game::at<V3>(actor,game::kActorFacing)=forward;
-    game::at<V3>(actor,0xb8)=forward; // C_dog::Update's requested direction.
-    game::SetLocalPosition(dog.model,position);
-    game::SetLocalRotation(dog.model,QuatOf(M3{{Cross(up,forward),up,forward}}));
-    Update(dog.model);
+    MmlDogState state{};
+    if (!NativeDog(actor, state)) return;
+    const MmlVec3 at = Api(position), facing = Api(Norm({towardsChest.x, 0, towardsChest.z}, Vec(state.local_facing)));
+    if (!mod::H->dog_place(mod::M, actor, &at, &facing)) return;
     Apply(dog);
     for (int i=0;i<BoneCount;++i) dog.recoverFrom[i]=LocalPose(dog.frames[i]);
     Remove(dog);
@@ -706,10 +690,7 @@ void BeginRecovery(void *actor,Dog &dog) {
     dog.shot={};
     dog.knockTime=0.f;
 
-    using Choose=char (__thiscall *)(void *,int,int);
-    using SetAnim=void (__thiscall *)(void *,int);
-    reinterpret_cast<Choose>(game::Exe().dogChooseAction)(actor,0xd,0);
-    reinterpret_cast<SetAnim>(game::Exe().dogSetAnim)(actor,0);
+    mod::H->dog_resume(mod::M, actor);
 }
 
 void ApplyRecovery(Dog &dog) {
@@ -731,15 +712,19 @@ void ApplyRecovery(Dog &dog) {
 }
 
 void Start() {
-    const auto ai=game::Exe().dogAI, hit=game::Exe().dogHit;
-    const auto *host=mod::H;
-    const bool haveAI=host->hook(mod::M,ai,reinterpret_cast<void *>(&DogAI),reinterpret_cast<void **>(&nativeAI));
-    knockdownAvailable=haveAI &&
-        host->hook(mod::M,hit,reinterpret_cast<void *>(&DogHit),reinterpret_cast<void **>(&nativeHit));
-    if (!knockdownAvailable) {
-        if (haveAI) host->unhook(mod::M,ai);
-        mod::Warn("dog knockdown handover unavailable");
-    }
+    knockdownAvailable = mod::H->dog_ai_filter(mod::M, HoldDogAI, nullptr) != 0;
+    if (!knockdownAvailable) mod::Warn("dog knockdown handover unavailable");
+}
+
+void OnHit(void *actor, const MmlDogHit &hit) {
+    const auto it = tracked.find(actor);
+    if (it == tracked.end() || it->second.model != hit.model || !it->second.captured ||
+        it->second.body || !knockdownAvailable) return;
+    auto &dog = it->second;
+    const float applied = hit.health_before - hit.health_after;
+    if ((hit.type == 0 || hit.type == 2) && hit.health_after > 0 && applied >= 15.f) dog.knockTime = .35f;
+    if (hit.type == 0 && hit.has_ray && applied > 0 && dog.shot.remaining <= 0)
+        dog.shot = {Vec(hit.origin), Norm(Vec(hit.direction)), applied, .25f};
 }
 
 void PrepareStep(float dt,const V3 &player) {
@@ -747,9 +732,9 @@ void PrepareStep(float dt,const V3 &player) {
     std::vector<void *> actors;
     game::ListActors(&actors);
     for (void *actor:actors) {
-        if (!actor || game::at<int>(actor,game::kActorType)!=kDog) continue;
-        void *model=game::at<void *>(actor,game::kActorFrame);
-        if (!model || !(game::at<uint32_t>(model,game::kFrameFlags)&1)) continue;
+        MmlDogState state{};
+        if (!NativeDog(actor, state) || !(state.flags & MML_DOG_MODEL_VISIBLE)) continue;
+        void *model = state.model;
         auto found=tracked.find(actor);
         if (found!=tracked.end() && found->second.model!=model) {
             Remove(found->second);
@@ -766,7 +751,7 @@ void PrepareStep(float dt,const V3 &player) {
         if (!dog.frames[0]) continue;
         dog.shotBudgetUsed=0.f;
         dog.localShotUsed={};
-        const bool dead=Dead(actor);
+        const bool dead = state.health <= 0.f;
         if (dog.recovery>0.f) {
             if (!dead) {
                 dog.recovery=std::max(0.f,dog.recovery-dt);
@@ -893,13 +878,12 @@ unsigned Blast(V3 centre,float radius,float speed,float lift) {
     return thrown;
 }
 std::size_t AppendShotExclusions(void **objects,std::size_t count,std::size_t capacity) {
-    // C_dog::Death removes these two volumes at the end of the native death clip.
-    constexpr int nativeVolumes[]={0x234,0x238};
     for (const auto &[actor,dog]:tracked) {
         if (!dog.body) continue;
-        for (int offset:nativeVolumes) {
+        MmlDogState state{};
+        if (!NativeDog(actor, state) || state.model != dog.model) continue;
+        for (void *volume : state.volumes) {
             if (count==capacity) return count;
-            void *volume=game::at<void *>(actor,offset);
             if (volume && std::find(objects,objects+count,volume)==objects+count)
                 objects[count++]=volume;
         }
@@ -923,20 +907,22 @@ bool TraceShot(V3 from,V3 axis,float limit,ShotHit &hit) {
 void HitBody(const ShotHit &hit,V3 direction,float damage,void *shooter) {
     auto &dog=tracked.at(hit.actor);
     PushSimulatedDog(dog,hit.part,hit.point,direction,damage);
-    if (!Dead(hit.actor) && nativeHit) {
-        V3 point=hit.point;
+    if (!Dead(hit.actor)) {
+        const MmlVec3 point = Api(hit.point), dir = Api(direction);
         dog.quiet=0.f;
-        nativeHit(hit.actor,nullptr,0,&direction,&point,nullptr,damage,shooter,0,nullptr);
+        mod::H->dog_bullet_hit(mod::M, hit.actor, &point, &dir, damage, shooter);
         return;
     }
     ++dog.corpseHits;
     dog.lastHitPart=hit.part;
-    if (dog.bloodEffects<9 && game::EmitBloodImpact(hit.point,direction*3.f,.7f))
+    const MmlVec3 point = Api(hit.point), velocity = Api(direction * 3.f);
+    if (dog.bloodEffects<9 && mod::H->blood_impact(mod::M, &point, &velocity, .7f))
         ++dog.bloodEffects;
 }
 void DrawPose() {
     for (auto &[actor,dog]:tracked) {
-        if (game::at<void *>(actor,game::kActorFrame)!=dog.model) continue;
+        MmlDogState state{};
+        if (!NativeDog(actor, state) || state.model != dog.model) continue;
         if (dog.body) Apply(dog);
         else if (dog.recovery>0.f) ApplyRecovery(dog);
     }
@@ -963,7 +949,9 @@ void Save() {
         SavedDog entry{};
         entry.model=dog.modelTag;
         entry.name=NameOf(dog);
-        entry.nativePosition=game::at<V3>(actor,game::kActorPos);
+        MmlDogState state{};
+        if (!NativeDog(actor, state)) continue;
+        entry.nativePosition = Vec(state.local_pos);
         entry.sleeping=!dog.body->IsActive(false);
         entry.living=!Dead(actor);
         entry.bloodEffects=dog.bloodEffects;

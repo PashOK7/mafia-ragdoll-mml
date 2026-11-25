@@ -122,7 +122,7 @@ and the time of the fastest change in the IK correction. Older captures retain t
 ## Building
 
 Use a MafiaModLoader SDK that declares the camera, car interaction and transport APIs. Ragdoll
-v0.1.65 uses transport occupant events, railway operations and the shared projectile provider.
+v0.1.66 uses transport occupant events, railway operations, projectile providers and dog services.
 Pair the updated DLL with a loader that provides these services. Ragdoll v0.1.60
 supports legacy loaders.
 

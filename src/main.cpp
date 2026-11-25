@@ -60,6 +60,7 @@ void OnEvent(const MmlEvent *ev, void *) {
     case MML_EVENT_HUMAN_HIT:
     case MML_EVENT_PEDESTRIAN_HIT: if (!loading) core::OnHit(*ev); break;
     case MML_EVENT_BULLET_HIT: if (!loading && ev->bullet) dogs::Bullet(*ev->bullet); break;
+    case MML_EVENT_DOG_HIT: if (!loading && ev->dog_hit) dogs::OnHit(ev->actor, *ev->dog_hit); break;
     case MML_EVENT_TRANSPORT_OCCUPANT_KILL:
     case MML_EVENT_TRANSPORT_SHOT:
     case MML_EVENT_TRAFFIC_DRIVER_CLONE: core::OnTransportModel(*ev); break;
@@ -117,7 +118,8 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the car interaction SDK");
         return 1;
     }
-    if (!MML_HAS(H, projectile_trace) || !H->projectile_trace || !H->transport_occupant_flags || !H->railway_carriage_at ||
+    if (!MML_HAS(H, blood_impact) || !H->dog_state || !H->dog_ai_filter || !H->dog_place || !H->dog_resume ||
+        !H->dog_bullet_hit || !H->blood_impact || !H->projectile_trace || !H->transport_occupant_flags || !H->railway_carriage_at ||
         !H->railway_carriage_frame || !H->railway_cabin_ray || !H->railway_passenger || !H->railway_set_passenger) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the transport and railway SDK");
         return 1;
@@ -130,8 +132,9 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
     }
     if (!H->subscribe(M, MML_EVENT_TRANSPORT_OCCUPANT_KILL, OnEvent, nullptr) ||
         !H->subscribe(M, MML_EVENT_TRANSPORT_SHOT, OnEvent, nullptr) ||
-        !H->subscribe(M, MML_EVENT_TRAFFIC_DRIVER_CLONE, OnEvent, nullptr)) {
-        H->log(M, MML_LOG_ERROR, "the loader could not install transport occupant events");
+        !H->subscribe(M, MML_EVENT_TRAFFIC_DRIVER_CLONE, OnEvent, nullptr) ||
+        !H->subscribe(M, MML_EVENT_DOG_HIT, OnEvent, nullptr)) {
+        H->log(M, MML_LOG_ERROR, "the loader could not install native transport or dog events");
         return 1;
     }
     for (MmlEventType t : {MML_EVENT_MISSION_TICK, MML_EVENT_RENDER_BEGIN, MML_EVENT_RENDER_WORLD, MML_EVENT_RENDER_END,

@@ -1193,3 +1193,10 @@ The mod supplies capsule and rigid-body candidates through the loader. Native co
 nearest-hit arbitration, projectile termination and scoped dog-volume exclusions are SDK
 operations. The transport and Motel Clark replays passed on 1.0 and 1.2. The tested pair is
 installed in Mafia10Fixes, with backup `mml/backup-projectile-sdk-bfbe731b183f4fe992d2d9f0f6caaa77/`.
+
+## 2026-11-25 — Dog lifecycle SDK (0.1.66)
+
+The mod uses shared native hit outcomes, AI filtering, collision handles, placement and
+locomotion reset. Both labs passed the Motel Clark replay including nonlethal recovery,
+repeat projectile hits, car impact and restoration from the game's save. Mafia10Fixes
+has the verified pair, with backup `mml/backup-dog-sdk-34dc4851db4542fd86441b240dbd5fbd/`.
