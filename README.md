@@ -121,9 +121,10 @@ and the time of the fastest change in the IK correction. Older captures retain t
 
 ## Building
 
-Use a MafiaModLoader SDK that declares the camera provider, car interaction and transport occupant APIs.
-Ragdoll v0.1.62 uses transport occupant death and clone events. Pair the updated DLL with a loader
-that provides these events and `transport_occupant_flags`. Ragdoll v0.1.60 supports legacy loaders.
+Use a MafiaModLoader SDK that declares the camera, car interaction and transport APIs. Ragdoll
+v0.1.63 uses transport occupant death and clone events and the railway passenger and collision
+operations. Pair the updated DLL with a loader that provides these services. Ragdoll v0.1.60
+supports legacy loaders.
 
 MafiaModLoader's repository beside this one (or `-DMML_ROOT=<its path>`), Visual Studio 2022 with the x86 tools:
 

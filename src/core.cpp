@@ -665,48 +665,30 @@ void RememberWreckInterior(void *car, void *model, const V3 *points) {
 
 // ---- people in a tram (a vehicle they walk in, type 8): the game keeps such a person in the tram's space; a ragdoll
 // lives in the world, so he is taken out the game's own way when it starts and put back when he gets up on its floor
-// (game_build.h humanPlatform, tramCarOf; C_human +0x9C the vehicle to go into, +0x584 which of its cars: both builds)
-constexpr int kHumanToVehicle = 0x9C, kHumanTramCar = 0x584;
-struct RailPassenger { void *tram; int car; float deck; };
+struct RailPassenger { void *tram{}; int car = -1; float deck{}; };
 std::unordered_map<void *, RailPassenger> g_railPassengers;
-void *TramOf(void *h) {
-    void *v = game::at<void *>(h, game::kHumanVehicle);
-    return v && game::at<uint32_t>(v, game::kActorType) == 8 ? v : nullptr;
+RailPassenger LeaveTram(void *h) {
+    if (IsPed(h)) return {};
+    RailPassenger passenger;
+    passenger.tram = H->railway_passenger(M, h, &passenger.car);
+    if (!passenger.tram) return {};
+    const bool ok = H->railway_set_passenger(M, h, nullptr, 0) != 0;
+    LOG("%p out of tram %p for its ragdoll (the game's way out)%s", h, passenger.tram, ok ? "" : ": FAILED");
+    return ok ? passenger : RailPassenger{};
 }
-bool SafePlatform(void *h, bool in) {
-    auto f = [&] { reinterpret_cast<void(__thiscall *)(void *, char)>(game::Exe().humanPlatform)(h, in ? 1 : 0); };
-    return Guarded(f);
-}
-int SafeTramCar(void *tram, const V3 &p) {
-    float pos[3] = {p.x, p.y, p.z};
-    int r = -1;
-    auto f = [&] { r = reinterpret_cast<int(__thiscall *)(void *, float *)>(game::Exe().tramCarOf)(tram, pos); };
-    return Guarded(f) ? r : -1;
-}
-void *LeaveTram(void *h) {
-    if (!game::Exe().humanPlatform || IsPed(h)) return nullptr;
-    void *tram = TramOf(h);
-    if (!tram) return nullptr;
-    bool ok = SafePlatform(h, false);
-    LOG("%p out of tram %p for its ragdoll (the game's way out)%s", h, tram, ok ? "" : ": FAULTED");
-    return ok ? tram : nullptr;
-}
-void BackIntoTram(void *h, void *tram) {
-    if (!tram) return;
-    game::at<void *>(h, kHumanToVehicle) = tram;
-    SafePlatform(h, true);
+void BackIntoTram(void *h, const RailPassenger &passenger) {
+    if (passenger.tram) H->railway_set_passenger(M, h, passenger.tram, passenger.car);
 }
 // The game keeps one private collision grid in each carriage's own coordinates.
 struct Cabin {
-    void *frame;
-    void *grid;
+    void *frame{}, *railway{};
+    int carriage = -1;
+    float speed{};
     bool Open(void *tram, int car) {
-        if (car < 0 || car > game::at<int>(tram, game::kRailwayVagonCount)) return false;
-        auto grids = game::at<uint8_t *>(tram, 0xFC);
-        auto cars = game::at<void **>(tram, game::kRailwayVagons);
-        frame = car == 0 ? game::at<void *>(tram, game::kActorFrame) : cars ? cars[car-1] : nullptr;
-        grid = grids ? grids + 16 * car : nullptr;
-        return frame && grid;
+        railway = tram;
+        carriage = car;
+        frame = H->railway_carriage_frame(M, railway, carriage, &speed);
+        return frame != nullptr;
     }
     V3 Local(V3 world) const {
         const float *m = game::WorldMatrix(frame);
@@ -717,11 +699,9 @@ struct Cabin {
         return M3::Raw(m).Apply(local) + V3{m[12], m[13], m[14]};
     }
     bool Floor(V3 from, float depth, float *height) const {
-        using Ray = void *(__thiscall *)(void *, void *, const V3 *, const V3 *, V3 *, V3 *, int);
-        const V3 delta{0, -depth, 0};
-        V3 hit{}, normal{};
-        auto ray = reinterpret_cast<Ray>(game::Exe().testLineInVehicle);
-        if (!ray(game::Collision(), grid, &from, &delta, &hit, &normal, 2) || normal.y < .5f) return false;
+        const MmlVec3 start{from.x, from.y, from.z}, end{from.x, from.y - depth, from.z};
+        MmlVec3 hit{}, normal{};
+        if (!H->railway_cabin_ray(M, railway, carriage, &start, &end, &hit, &normal) || normal.y < .5f) return false;
         *height = hit.y;
         return true;
     }
@@ -734,12 +714,12 @@ struct Cabin {
 HumanMotion ReadHumanMotion(void *human, int state, V3 point) {
     if (void *car = SeatCarOf(human)) return {CarPointVelocity(car, point), "car"};
     V3 v = game::FromParentDir(ModelOf(human), game::HumanMovementVelocity(human, state));
-    if (void *tram = TramOf(human)) {
+    int carriage;
+    if (void *tram = H->railway_passenger(M, human, &carriage)) {
         Cabin cabin{};
-        if (cabin.Open(tram, game::at<int>(human, kHumanTramCar))) {
+        if (cabin.Open(tram, carriage)) {
             const V3 forward = M3::FromWorld(game::WorldMatrix(cabin.frame)).r[2];
-            const float speed = game::at<float>(tram, 0xD4); // C_railway::GetActorSpeed
-            if (std::isfinite(speed)) v += forward * speed;
+            if (std::isfinite(cabin.speed)) v += forward * cabin.speed;
         }
         return {FinitePoint(v) ? v : V3{}, "railway"};
     }
@@ -749,7 +729,7 @@ HumanMotion ReadHumanMotion(void *human, int state, V3 point) {
 }
 
 void EnterTramUnder(void *h, const V3 &pelvis) {
-    if (!game::Exe().humanPlatform || IsPed(h) || TramOf(h)) return;
+    if (IsPed(h) || H->railway_passenger(M, h, nullptr)) return;
     // Resolve the fitted root against the carriage's private walking geometry. Render meshes
     // include steps and overhangs and do not cover every trailing carriage.
     std::vector<void *> nearby;
@@ -760,7 +740,8 @@ void EnterTramUnder(void *h, const V3 &pelvis) {
     float deck = 0, distance = 1.f;
     for (void *candidate : nearby) {
         if (game::at<int>(candidate, game::kActorType) != game::kActorTypeRailway) continue;
-        const int index = SafeTramCar(candidate, pelvis);
+        const MmlVec3 at{pelvis.x, pelvis.y, pelvis.z};
+        const int index = H->railway_carriage_at(M, candidate, &at);
         Cabin cabin{};
         float floor;
         if (!cabin.Open(candidate, index)) continue;
@@ -773,10 +754,7 @@ void EnterTramUnder(void *h, const V3 &pelvis) {
         deck = floor;
         distance = std::fabs(gap);
     }
-    if (!v) return;
-    game::at<int>(h, kHumanTramCar) = car;
-    game::at<void *>(h, kHumanToVehicle) = v;
-    if (!SafePlatform(h, true) || TramOf(h) != v) return;
+    if (!v || !H->railway_set_passenger(M, h, v, car)) return;
     g_railPassengers[h] = {v, car, deck};
     if (h == H->human_player(M)) {
         g_playerRisingUntil = 0;
@@ -813,9 +791,9 @@ bool CrossedGround(const V3 &feet, float deckY, MmlHit *ground) {
 }
 
 bool WatchPassenger(void *h, RailPassenger *known) {
-    void *tram = TramOf(h);
+    int car;
+    void *tram = H->railway_passenger(M, h, &car);
     if (!tram || IsDead(h)) return false;
-    const int car = game::at<int>(h, kHumanTramCar);
     if (known && (known->tram != tram || known->car != car)) return false;
     Cabin cabin{};
     void *model = game::at<void *>(h, game::kActorFrame);
@@ -840,7 +818,7 @@ bool WatchPassenger(void *h, RailPassenger *known) {
     // Only recover a surface the passenger has already crossed. Over open air the native fall continues.
     MmlHit ground{};
     const bool crossed = CrossedGround(world, rail.y, &ground);
-    if (!SafePlatform(h, false) || TramOf(h)) return true;
+    if (!H->railway_set_passenger(M, h, nullptr, 0)) return true;
     if (MML_HAS(H, human_get_up_cancel) && H->human_get_up_cancel) H->human_get_up_cancel(M, h);
     if (crossed) {
         const MmlVec3 at{ground.pos[0], ground.pos[1] + .03f, ground.pos[2]};
@@ -1631,7 +1609,7 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
         };
         Guarded(captureMotion);
     }
-    void *leftTram = LeaveTram(actor);
+    const RailPassenger leftTram = LeaveTram(actor);
     auto r = std::make_unique<Ragdoll>();
     r->puppet = puppet;
     r->vehicleImpact = struckBy != nullptr;

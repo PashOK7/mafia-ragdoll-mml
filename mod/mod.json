@@ -1,7 +1,7 @@
 {
   "id": "ragdoll",
   "name": "Ragdolls: physical bodies for the dead and the knocked down (Jolt Physics)",
-  "version": "0.1.62",
+  "version": "0.1.63",
   "type": "native",
   "entry": "ragdoll.dll",
   "enabled": true,

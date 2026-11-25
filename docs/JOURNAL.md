@@ -1168,3 +1168,14 @@ DLL SHA-256 `99DA1217682AB69D113C18A42D87D170661F80B85D7F9BEC3C8BF8A179840109` i
 the matching host in Mafia10Fixes and both labs. Owner backup
 `mml/backup-transport-sdk-2109524782644e23a72d4d074500710e/`. Windows error 740 blocked the
 automated launch of the owner's copy.
+
+## 2026-11-25 — Railway operations moved to the SDK (0.1.63 candidate)
+
+The native carriage query, deck ray, and human attachment and exit now use the shared host.
+The Rust railway fixture passed on both builds with the candidate loader. End-to-end recovery
+still fails when the player is displaced at ragdoll start. The same failure reproduces with
+the 0.1.62 pair. Testing a fresh tram boarded through the SDK reproduced the displacement
+with no direct fixture writes when boarding. The host now propagates the model's final parent
+to the descendant pose caches after the native link changes. Both builds passed all 32 railway
+and Rust SDK checks. The verified pair is installed in Mafia10Fixes with a backup in
+`mml/backup-railway-sdk-a0d3e9cf9ccc44d5ad18706470df2cdb/`.
