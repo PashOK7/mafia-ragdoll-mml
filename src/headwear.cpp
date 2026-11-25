@@ -6,7 +6,6 @@
 #include <unordered_set>
 #include "headwear.h"
 #include "hat_model.h"
-#include "game.h"
 #include "mod.h"
 #include "ragdoll.h"
 #include "jolt_world.h"
@@ -595,7 +594,7 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     const std::string &name=*mount.name;
     void *prop=H->prop_create(M,(name+"_lined").c_str(),nullptr,&position.x,&rotation.w,mount.scale);
     if (!prop) return false;
-    game::DisableFrameShadowReceivers(prop);
+    H->prop_disable_shadow_receivers(M, prop);
     JPH::BodyCreationSettings settings(mount.shape,J(jolt_world::ToJolt(position)),q,
                                        JPH::EMotionType::Dynamic,jolt_world::kDynamic);
     settings.mOverrideMassProperties=JPH::EOverrideMassProperties::CalculateInertia;

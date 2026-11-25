@@ -141,9 +141,17 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
         logs=[line for line in game.tool('log_tail',lines=100).splitlines() if line not in previous]
         check_handover(logs)
         assert any('headwear separation' in line for line in logs),logs[-15:]
-        early_flight=next((float(line.split(' forward ')[1].split()[0]) for line in logs
-                           if 'headwear flight remaining 24 ' in line),0)
-        assert early_flight>(.22 if moving else .38),(early_flight,logs[-15:])
+        flight_start=next(i for i,line in enumerate(logs) if f'headwear detached: rdhat_{model} ' in line)
+        flight_logs=logs[flight_start:]
+        sample=next(i for i,line in enumerate(flight_logs) if 'headwear flight remaining 24 ' in line)
+        steps=8
+        if moving and any('headwear native ground support' in line for line in flight_logs[:sample]):
+            # Compare the same forward travel per step before the first real ground stop.
+            ground=next(i for i,line in enumerate(flight_logs) if 'headwear contact layer 0 ' in line)
+            sample=next(i for i,line in enumerate(flight_logs[:ground]) if 'headwear flight remaining 28 ' in line)
+            steps=4
+        early_flight=float(flight_logs[sample].split(' forward ')[1].split()[0])
+        assert early_flight>(.22 if moving else .38)*steps/8,(early_flight,logs[-15:])
         ghost_contacts=[line for line in logs if 'headwear contact layer 0 rdhat_' in line]
         assert not ghost_contacts,ghost_contacts
         if model=='civil12':
@@ -153,7 +161,7 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
             speed=float(later.split(' speed ')[1].split()[0])
             assert forward-early_flight>.25 and speed>1.0,logs[-15:]
         print(game.build,model,'moving bullet hit' if moving else 'eight-pellet shot',
-              'hat travel in first eight flight frames',early_flight,'m')
+              'hat travel in first',steps,'flight frames',early_flight,'m')
     finally:
         game.cleanup()
         game.tool('teleport',to=player_start)

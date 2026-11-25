@@ -35,7 +35,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include "game.h"
 #include "jolt_ragdoll.h"
 #include "pull_reach.h"
 #include "jolt_world.h"
@@ -81,7 +80,6 @@ unsigned g_tick;
 DWORD g_playerRisingUntil;   // the player gets up (human_get_up) until then, or 0
 float g_lastDt = 1.0f / 60.0f;
 
-constexpr int kHumanPlaying = 0x70; // C_human::PersonAnim, also read by MML human_anim_state
 struct HumanTrack {
     int clip = 0, state = 0, time = 0, duration = 0;
 };
@@ -184,31 +182,35 @@ template <class F> bool Guarded(F &f) {
 }
 
 // ---- people and pedestrians
-constexpr int kPedPos = 0x10, kPedModel = 0x40, kPedHealth = 0x15C, kPedAnimation = 0x160, kPedActive = 0x0C;
 std::unordered_set<void *> g_peds;   // the traffic's elements this tick
 std::vector<MmlPedestrian> g_pedList;
 std::vector<void *> g_humanList;
 
 void ListPeople() {
-    int n = H->humans_list(M, nullptr, 0);
-    g_humanList.resize(std::max(n, 0) + 32);
-    n = H->humans_list(M, g_humanList.data(), (int)g_humanList.size());
+    g_humanList.resize(std::max<size_t>(64, g_humanList.capacity()));
+    int n = H->humans_list(M, g_humanList.data(), static_cast<int>(g_humanList.size()));
+    if (n > static_cast<int>(g_humanList.size())) {
+        g_humanList.resize(n + 32);
+        n = H->humans_list(M, g_humanList.data(), static_cast<int>(g_humanList.size()));
+    }
     g_humanList.resize(std::min<size_t>(std::max(n, 0), g_humanList.size()));
-    int p = H->pedestrians_list(M, nullptr, 0);
-    g_pedList.resize(std::max(p, 0) + 32);
-    for (MmlPedestrian &x : g_pedList) x.size = sizeof x;
-    p = H->pedestrians_list(M, g_pedList.data(), (int)g_pedList.size());
+    g_pedList.resize(std::max<size_t>(64, g_pedList.capacity()));
+    int p = H->pedestrians_list(M, g_pedList.data(), static_cast<int>(g_pedList.size()));
+    if (p > static_cast<int>(g_pedList.size())) {
+        g_pedList.resize(p + 32);
+        p = H->pedestrians_list(M, g_pedList.data(), static_cast<int>(g_pedList.size()));
+    }
     g_pedList.resize(std::min<size_t>(std::max(p, 0), g_pedList.size()));
     g_peds.clear();
     for (const MmlPedestrian &x : g_pedList) g_peds.insert(x.element);
 }
 bool IsPed(void *key) { return g_peds.count(key) != 0; }
-void *ModelOf(void *key) { return game::at<void *>(key, IsPed(key) ? kPedModel : game::kActorFrame); }
-bool IsDead(void *key) { return IsPed(key) ? game::at<float>(key, kPedHealth) <= 0.0f : !game::at<uint8_t>(key, game::kActorAlive); }
+void *ModelOf(void *key) { return IsPed(key) ? PedestrianInfo(key).ped.model : H->actor_frame(M, key); }
+bool IsDead(void *key) { return IsPed(key) ? !PedestrianInfo(key).ped.alive : !ActorInfo(key).alive; }
 
 std::unordered_map<void *, bool> g_isHuman;
 bool HumanCheck(void *actor) {
-    void *f = game::at<void *>(actor, game::kActorFrame);
+    void *f = H->actor_frame(M, actor);
     return f && H->frame_find_child(M, f, "r_thigh") && H->frame_find_child(M, f, "l_hand");
 }
 bool IsHuman(void *actor) {
@@ -446,13 +448,14 @@ void TracePedestrian(CarHandover &entry, TrajectoryStage stage, uint64_t now) {
     sample.ms = now;
     bool valid = false;
     auto read = [&] {
-        if (ModelOf(entry.actor) != entry.model || !game::at<uint8_t>(entry.actor, kPedActive)) return;
+        const auto ped = PedestrianInfo(entry.actor);
+        if (ped.ped.model != entry.model || !ped.ped.spawned) return;
         const auto root = WorldFrame(entry.model);
         if (!root) return;
-        sample.element = game::at<V3>(entry.actor, kPedPos);
+        sample.element = FromApi(ped.ped.pos);
         sample.root = {root[12], root[13], root[14]};
-        sample.health = game::at<float>(entry.actor, kPedHealth);
-        sample.animation = game::at<int>(entry.actor, kPedAnimation);
+        sample.health = ped.ped.health;
+        sample.animation = ped.animation;
         if (entry.pelvisFrame) {
             if (const auto pelvis = WorldFrame(entry.pelvisFrame)) {
                 sample.pelvis = {pelvis[12], pelvis[13], pelvis[14]};
@@ -573,7 +576,10 @@ void Purge(std::span<Ragdoll *const> rebound = {}) {
 // to a new pedestrian: the game's again.
 bool AliveAgain(const Ragdoll *rd) {
     if (rd->puppet) return false;
-    if (rd->pedestrian) return !IsPed(rd->actor) || !game::at<uint8_t>(rd->actor, kPedActive) || !IsDead(rd->actor);
+    if (rd->pedestrian) {
+        const auto ped = PedestrianInfo(rd->actor).ped;
+        return !IsPed(rd->actor) || !ped.spawned || ped.alive;
+    }
     return !IsDead(rd->actor);
 }
 bool SafeAliveAgain(const Ragdoll *rd) {
@@ -587,7 +593,7 @@ bool SafeCapture(void *key, V3 *pts) {
     auto f = [&] {
         Ragdoll::PoseSnap pose;
         std::string err;
-        V3 dir = IsPed(key) ? V3{} : game::at<V3>(key, game::kActorFacing);
+        V3 dir = IsPed(key) ? V3{} : FromApi(ActorInfo(key).facing);
         ok = Ragdoll::Snapshot(ModelOf(key), IsPed(key) ? nullptr : &dir, &pose, &err);
         if (ok) memcpy(pts, pose.pts, sizeof pose.pts);
     };
@@ -597,7 +603,7 @@ bool SafeSnapshot(void *key, Ragdoll::PoseSnap *snap) {
     bool ok = false;
     auto f = [&] {
         std::string err;
-        V3 dir = IsPed(key) ? V3{} : game::at<V3>(key, game::kActorFacing);
+        V3 dir = IsPed(key) ? V3{} : FromApi(ActorInfo(key).facing);
         ok = Ragdoll::Snapshot(ModelOf(key), IsPed(key) ? nullptr : &dir, snap, &err);
     };
     return Guarded(f) && ok;
@@ -609,12 +615,8 @@ void *SeatCarOf(void *actor) {
 }
 
 HumanTrack ReadHumanTrack(void *human) {
-    const auto &exe = game::Exe();
-    HumanTrack result{game::at<int>(human, kHumanPlaying), game::at<int>(human, exe.humanState)};
-    using AnimTime = void(__fastcall *)(void *, void *, int *, int *);
-    reinterpret_cast<AnimTime>(exe.animTime)(&game::at<uint8_t>(human, exe.humanAnimMachine), nullptr,
-                                             &result.time, &result.duration);
-    return result;
+    const auto state = HumanMotionOf(human, MML_HUMAN_MOTION_TRACK);
+    return {state.clip, state.state, state.time_ms, state.length_ms};
 }
 
 bool ContinuousTrack(const HumanTrack &previous, const HumanTrack &current, float dt) {
@@ -625,9 +627,8 @@ bool ContinuousTrack(const HumanTrack &previous, const HumanTrack &current, floa
 }
 
 V3 CarPointVelocity(void *car, V3 point) {
-    const game::Car vehicle(car);
-    const V3 centre = vehicle.v<V3>(game::Exe().vehCentre);
-    const V3 velocity = vehicle.Velocity() - Cross(vehicle.AngularVelocity(), point - centre);
+    const auto motion = CarMotionOf(car);
+    const V3 velocity = FromApi(motion.velocity) + Cross(FromApi(motion.angular_velocity), point - FromApi(motion.center));
     return FinitePoint(velocity) ? velocity : V3{};
 }
 
@@ -701,9 +702,10 @@ struct Cabin {
     }
 };
 
-HumanMotion ReadHumanMotion(void *human, int state, V3 point) {
+HumanMotion ReadHumanMotion(void *human, V3 point) {
     if (void *car = SeatCarOf(human)) return {CarPointVelocity(car, point), "car"};
-    V3 v = game::FromParentDir(ModelOf(human), game::HumanMovementVelocity(human, state));
+    const auto motion = HumanMotionOf(human, MML_HUMAN_MOTION_VELOCITY);
+    V3 v = FromApi(motion.world_velocity);
     int carriage;
     if (void *tram = H->railway_passenger(M, human, &carriage)) {
         Cabin cabin{};
@@ -713,8 +715,8 @@ HumanMotion ReadHumanMotion(void *human, int state, V3 point) {
         }
         return {FinitePoint(v) ? v : V3{}, "railway"};
     }
-    const char *source = state == game::kHumanStateAir || state == game::kHumanStateRunJump ? "airborne" :
-        state == game::kHumanStateStand || state == game::kHumanStateMove ? "locomotion" : "animation";
+    const char *source = motion.state == MML_HUMAN_STATE_AIR || motion.state == MML_HUMAN_STATE_RUN_JUMP ? "airborne" :
+        motion.state == MML_HUMAN_STATE_STAND || motion.state == MML_HUMAN_STATE_MOVE ? "locomotion" : "animation";
     return {FinitePoint(v) ? v : V3{}, source};
 }
 
@@ -724,12 +726,12 @@ void EnterTramUnder(void *h, const V3 &pelvis) {
     // include steps and overhangs and do not cover every trailing carriage.
     std::vector<void *> nearby;
     vehicles::ListVehicles(pelvis, 80.f, nearby);
-    const V3 root = game::ActorWorldPos(h);
+    const V3 root = WorldPosition(h);
     void *v = nullptr;
     int car = -1;
     float deck = 0, distance = 1.f;
     for (void *candidate : nearby) {
-        if (game::at<int>(candidate, game::kActorType) != game::kActorTypeRailway) continue;
+        if (ActorInfo(candidate).kind != MML_ACTOR_RAILWAY) continue;
         const MmlVec3 at{pelvis.x, pelvis.y, pelvis.z};
         const int index = H->railway_carriage_at(M, candidate, &at);
         Cabin cabin{};
@@ -784,12 +786,12 @@ bool WatchPassenger(void *h, RailPassenger *known) {
     if (!tram || IsDead(h)) return false;
     if (known && (known->tram != tram || known->car != car)) return false;
     Cabin cabin{};
-    void *model = game::at<void *>(h, game::kActorFrame);
+    void *model = H->actor_frame(M, h);
     if (!model || !cabin.Open(tram, car) || H->frame_parent(M, model) != cabin.frame) return false;
     // Native boarding, exits, stationary passengers and an upward jump keep their owner.
-    if (game::at<int>(h, game::Exe().humanState) != game::kHumanStateAir ||
-        game::at<float>(h, game::kHumanFallSpeed) <= 0) return true;
-    V3 feet = game::at<V3>(h, game::kActorPos);
+    const auto motion = HumanMotionOf(h);
+    if (motion.state != MML_HUMAN_STATE_AIR || motion.fall_speed <= 0) return true;
+    const V3 feet = FromApi(ActorInfo(h).local_position);
     float deck;
     if (cabin.Standing(feet, &deck)) {
         if (known) known->deck = deck;
@@ -810,7 +812,7 @@ bool WatchPassenger(void *h, RailPassenger *known) {
     if (MML_HAS(H, human_get_up_cancel) && H->human_get_up_cancel) H->human_get_up_cancel(M, h);
     if (crossed) {
         const MmlVec3 at{ground.pos[0], ground.pos[1] + .03f, ground.pos[2]};
-        if (H->actor_teleport(M, h, &at, nullptr)) game::at<float>(h, game::kHumanFallSpeed) = 0;
+        if (H->actor_teleport(M, h, &at, nullptr)) H->human_clear_fall_speed(M, h);
     }
     LOG("%p left unsupported railway %p, carriage %d, feet %.3f below deck%s", h, tram, car,
         deck - feet.y, crossed ? " (crossed world surface)" : "");
@@ -885,18 +887,18 @@ void GiveShapes() {
 struct CarTrack { V3 pos, vel; unsigned tick; float speed = 0; unsigned reported = 0; float joltDelta = 0; };
 std::unordered_map<void *, CarTrack> g_carTracks;
 void TrackCars(float dt) {
-    void *pl = game::Player();
+    void *pl = PlayerActor();
     if (!pl || dt <= 0) return;
-    V3 pp = game::ActorWorldPos(pl);
+    V3 pp = WorldPosition(pl);
     static std::vector<void *> all;
     vehicles::ListVehicles(pp, 80.0f, all);
     for (void *a : all) {
-        void *m = game::at<void *>(a, game::kActorFrame);
+        const auto info = ActorInfo(a);
+        void *m = info.frame;
         if (!m) continue;
         const auto w = WorldFrame(m);
         V3 p{w[12], w[13], w[14]};
-        float speed = game::at<uint32_t>(a, game::kActorType) == 4 ?
-            Len(game::at<V3>(static_cast<uint8_t *>(a) + game::Exe().vehicle, game::Exe().vehVelocity)) : 0.0f;
+        const float speed = info.kind == MML_ACTOR_CAR ? Len(FromApi(CarMotionOf(a).velocity)) : 0.0f;
         auto it = g_carTracks.find(a);
         if (it != g_carTracks.end() && g_tick - it->second.tick == 1) {
             CarTrack &track = it->second;
@@ -912,14 +914,15 @@ void TrackCars(float dt) {
                     if (!ped.model || !ped.spawned) continue;
                     const auto w = WorldFrame(ped.model);
                     V3 at{w[12],w[13],w[14]};
-                    V3 stored = game::at<V3>(ped.element, kPedPos);
+                    const auto state = PedestrianInfo(ped.element);
+                    V3 stored = FromApi(state.ped.pos);
                     float d = std::min(Len(at - p), Len(stored - p));
                     if (d >= distance) continue;
                     nearest = ped.element;
                     distance = d;
                     model = at;
                     element = stored;
-                    animation = game::at<int>(ped.element, 0x160);
+                    animation = state.animation;
                 }
                 if (nearest) {
                     LOG("car hard-stop %p: %.2f -> %.2f m/s (dt %.3f), Jolt delta %.3f m/s; nearest pedestrian %p "
@@ -957,20 +960,18 @@ V3 CarVelocity(void *car) {
 // goes into the game's car: its velocity (moved to the game's centre of mass) and its turning (the game's sign: a
 // point moves at v - w x r), held to 3 m/s and 2 rad/s a step.
 void JoltCarKicks() {
-    const game::ExeBuild &x = game::Exe();
     for (const jolt_world::CarKick &k : jolt_world::CarKicks()) {
         void *car = const_cast<void *>(k.car);
-        if (game::at<uint32_t>(car, game::kActorType) != 4) continue;
-        uint8_t *veh = static_cast<uint8_t *>(car) + x.vehicle;
-        float m = game::at<float>(veh, x.vehMass);
-        if (!(m > 300.0f && m < 20000.0f)) continue;
-        V3 dv = k.dv + Cross(k.dw, game::at<V3>(veh, x.vehCentre) - k.com), dw = k.dw;
+        const auto motion = CarMotionOf(car);
+        if (!(motion.mass > 300.0f && motion.mass < 20000.0f)) continue;
+        V3 dv = k.dv + Cross(k.dw, FromApi(motion.center) - k.com), dw = k.dw;
         if (Len(dv) > 3.0f) dv = dv * (3.0f / Len(dv));
         if (Len(dw) > 2.0f) dw = dw * (2.0f / Len(dw));
-        auto track = g_carTracks.find(car);
-        if (track != g_carTracks.end()) track->second.joltDelta += Len(dv);
-        game::at<V3>(veh, x.vehVelocity) += dv;
-        game::at<V3>(veh, x.vehTurn) -= dw;
+        const auto linear = ToApi(dv), angular = ToApi(dw);
+        if (H->car_add_velocity(M, car, &linear, &angular)) {
+            auto track = g_carTracks.find(car);
+            if (track != g_carTracks.end()) track->second.joltDelta += Len(dv);
+        }
     }
 }
 bool SafeCarReactions() {
@@ -982,9 +983,8 @@ bool SafeCarReactions() {
 // one of four dead-occupant tracks (1.2: 588B40, 1.0: 4A90B0). The player's paired
 // pull lasts longer than the victim's clip, so keep the grip until Tommy lets go.
 bool BeingPulledFromCar(void *human) {
-    if (game::at<void *>(human, game::kHumanVehicle)) return false;
-    const int clip = game::at<int>(human, kHumanPlaying);
-    if (clip < 312 || clip > 315) return false;
+    const auto state = HumanMotionOf(human);
+    if (state.vehicle || state.clip < 312 || state.clip > 315) return false;
     const HumanTrack track = ReadHumanTrack(human);
     return track.state == 4 && track.time < track.duration;
 }
@@ -1049,6 +1049,8 @@ void SampleRailway(float dt) {
         if (!jolt_world::RailwaySample(o.frame, o.body.get(), pelvis, &step)) continue;
         const auto matrix = WorldFrame(o.frame);
         if (!matrix) continue;
+        MmlRailwayMotionState motion{sizeof(MmlRailwayMotionState)};
+        if (!H->railway_motion_state(M, o.carrier, &motion)) continue;
         const M3 inverse = M3::FromWorld(matrix.data()).T();
         const V3 origin{matrix[12],matrix[13],matrix[14]};
         const V3 head = o.body->BodyPos(Ragdoll::B_HEAD);
@@ -1056,8 +1058,8 @@ void SampleRailway(float dt) {
         g_railTrace.push_back({
             reinterpret_cast<uintptr_t>(o.model), reinterpret_cast<uintptr_t>(o.carrier),
             g_tick, o.body->serial, jolt_world::CabinVersion(o.frame), shot ? g_lastBullet.tick : 0u,
-            o.carriage, game::at<int>(o.carrier,0xdc),
-            dt, o.body->age, game::at<float>(o.carrier,0xd4), game::at<float>(o.carrier,0xd0),
+            o.carriage, motion.phase,
+            dt, o.body->age, motion.speed, motion.target_speed,
             Len(step.cabinPosition-origin), o.drawnNeckError, shot ? g_lastBullet.localDv : 0.f,
             origin, inverse.Apply(pelvis-origin), inverse.Apply(head-origin),
             inverse.Apply(o.body->BodyVel(Ragdoll::B_PELVIS)-step.pointVelocity),
@@ -1263,7 +1265,7 @@ bool RailMover(const Occupant &o, smoke::Mover &m) {
 }
 
 void StartOccupant(Occupant o,const smoke::Mover *railMover=nullptr) {
-    if (!g_cfg.enabled || !o.model || !game::Player() || !jolt_ragdoll::Enabled()) return;
+    if (!g_cfg.enabled || !o.model || !PlayerActor() || !jolt_ragdoll::Enabled()) return;
     for (const auto &other : g_occupants) if (other.model == o.model) return;
     smoke::Mover carMover;
     if (!o.rail && !vehicles::MoverOf(o.carrier, &carMover)) return;
@@ -1276,10 +1278,9 @@ void StartOccupant(Occupant o,const smoke::Mover *railMover=nullptr) {
     }
     o.body->railOccupant = o.rail;
     if (railMover) {
-        // Each carriage follows its own tangent through a curve. The game's
-        // speed at +D4 is the scalar used by C_railway::GetActorSpeed.
-        const float speed=game::at<float>(o.carrier,0xd4);
-        if (std::fabs(speed)<45.f) {
+        // Each carriage follows its own tangent through a curve.
+        float speed = 0.f;
+        if (H->railway_carriage_frame(M, o.carrier, o.carriage, &speed) && std::fabs(speed)<45.f) {
             const V3 velocity=railMover->ax[2]*speed;
             o.body->SetMotionFrom(velocity);
         }
@@ -1350,7 +1351,6 @@ void ApplyTransportShot(const MmlTransportShot &shot) {
 
 enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, LooseHat };
 
-V3 FromApi(MmlVec3 value) { return {value.x, value.y, value.z}; }
 
 int ProjectileExclusions(void **objects, int capacity, void *) {
     if (!g_cfg.enabled || !g_cfg.bullets) return 0;
@@ -1471,8 +1471,8 @@ bool TakeClonedDriver(void *human) {
             it->model, model, it->carrier, human, body->serial, body->age);
         g_occupants.erase(it);
         body->actor = human;
-        body->nativeSeatActor = human != game::Player();
-        body->keyVtable = game::at<uint32_t>(human, 0);
+        body->nativeSeatActor = human != PlayerActor();
+        body->keyVtable = ActorInfo(human).class_token;
         WatchRagdoll(body.get());
         body->Apply();
         g_ragdolls.push_back(std::move(body));
@@ -1496,8 +1496,8 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
             auto body = std::move(occupant->body);
             g_occupants.erase(occupant);
             body->actor = actor;
-            body->nativeSeatActor = actor != game::Player();
-            body->keyVtable = game::at<uint32_t>(actor, 0);
+            body->nativeSeatActor = actor != PlayerActor();
+            body->keyVtable = ActorInfo(actor).class_token;
             g_ragdolls.push_back(std::move(body));
             return g_ragdolls.back().get();
         }
@@ -1509,7 +1509,7 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
     if (!ped) {
         auto captureMotion = [&] {
             humanMotion = beforeHit ? beforeHit->motion :
-                ReadHumanMotion(actor, game::at<int>(actor, game::Exe().humanState), game::ActorWorldPos(actor));
+                ReadHumanMotion(actor, WorldPosition(actor));
         };
         Guarded(captureMotion);
     }
@@ -1527,7 +1527,7 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
     Ragdoll::PoseSnap currentPose{};
     bool preHitPose = false;
     const auto hist = g_poses.find(actor);
-    V3 dir = ped ? V3{} : game::at<V3>(actor, game::kActorFacing);
+    V3 dir = ped ? V3{} : FromApi(ActorInfo(actor).facing);
     bool inited = false;
     auto init = [&] {
         void *model = ModelOf(actor);
@@ -1579,9 +1579,9 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
         return nullptr;
     }
     r->pedestrian = ped;
-    r->nativeSeatActor = !ped && actor != game::Player();
+    r->nativeSeatActor = !ped && actor != PlayerActor();
     r->SetMotionFrom(rootVelocity, prev, dt, motionEnd);
-    r->keyVtable = game::at<uint32_t>(actor, 0);
+    r->keyVtable = ped ? 0 : ActorInfo(actor).class_token;
     V3 pv = r->BodyVel(Ragdoll::B_PELVIS);
     const char *poseSource = !startPose ? "now" : preHitPose ? "before car hit" :
         beforeHit && startPose == &beforeHit->pose ? "before hit" : "last tick";
@@ -1633,9 +1633,9 @@ Ragdoll *Start(void *actor, bool puppet, std::string *err, const void *struckBy 
 // 15 body parts from this tick's pose
 void JoltMovers(std::vector<smoke::Mover> &out) {
     out.clear();
-    void *pl = game::Player();
+    void *pl = PlayerActor();
     if (!pl) return;
-    V3 pp = game::ActorWorldPos(pl);
+    V3 pp = WorldPosition(pl);
     vehicles::GatherVehicles(pp - V3{40, 15, 40}, pp + V3{40, 15, 40}, out);
     auto addVehicle = [&](void *car, const Ragdoll &body) {
         if (!car || std::any_of(out.begin(), out.end(), [&](const smoke::Mover &m) { return m.key == car; })) return;
@@ -1725,7 +1725,7 @@ bool CanChangeNativeSeat(const Ragdoll &body) {
 }
 
 bool CanAcquireNativeSeat(const Ragdoll &body) {
-    return CanChangeNativeSeat(body) && !game::at<void *>(body.actor, game::kHumanVehicle) &&
+    return CanChangeNativeSeat(body) && !HumanMotionOf(body.actor).vehicle &&
            !jolt_ragdoll::SeatedCar(&body) && jolt_ragdoll::Has(&body) &&
            !jolt_ragdoll::WaitingForGround(&body);
 }
@@ -1874,7 +1874,7 @@ void EnterCar(const CarEntry &entry) {
 }
 
 bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
-    if (!g_cfg.enabled || player != game::Player() || game::at<void *>(player, game::kHumanVehicle)) return false;
+    if (!g_cfg.enabled || player != PlayerActor() || HumanMotionOf(player).vehicle) return false;
     const uint32_t flags = H->road_car_flags(M, car);
     if (!(flags & MML_ROAD_CAR) || (flags & MML_ROAD_WRECK)) return false;
     MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
@@ -1920,7 +1920,7 @@ bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
 
 bool InterruptObstructedEntry(void *human) {
     const CarEntry entry = g_carEntry;
-    if (!g_cfg.enabled || !entry.car || entry.player != human || human != game::Player()) return false;
+    if (!g_cfg.enabled || !entry.car || entry.player != human || human != PlayerActor()) return false;
     void *car = entry.car;
     const int seat = entry.seat;
     if (!H->car_entry_reserved(M, human, car, seat)) return false;
@@ -1951,8 +1951,8 @@ int CarInteraction(const MmlCarInteraction *event, void *) {
         bool consumed = false;
         auto check = [&] {
             consumed = ClearCarEntry(human, car, seat, event->alternate);
-            if (!consumed) g_carEntry = {human, car, seat, event->alternate, game::ActorWorldPos(human),
-                                        game::at<V3>(human, game::kActorFacing)};
+            if (!consumed) g_carEntry = {human, car, seat, event->alternate, WorldPosition(human),
+                                        FromApi(ActorInfo(human).facing)};
         };
         if (!Guarded(check)) {
             LOG("car entry check faulted for seat %d of %p", seat, car);
@@ -1980,18 +1980,19 @@ void ContinueCarEntry(float dt) {
     if (g_interruptedEntry.car) {
         const CarEntry retry = g_interruptedEntry;
         g_interruptedEntry = {};
-        if (retry.player == game::Player() && !IsDead(retry.player)) EnterCar(retry);
+        if (retry.player == PlayerActor() && !IsDead(retry.player)) EnterCar(retry);
     }
     if (g_carEntry.player && InterruptObstructedEntry(g_carEntry.player)) return;
     auto &pending = g_doorPull;
     if (!pending.car) return;
     const auto *body = Find(pending.victim);
-    if (pending.player != game::Player() || IsDead(pending.player) ||
-        game::at<void *>(pending.player, game::kHumanVehicle) || !body || body->serial != pending.serial) {
+    const auto motion = HumanMotionOf(pending.player);
+    if (pending.player != PlayerActor() || IsDead(pending.player) ||
+        motion.vehicle || !body || body->serial != pending.serial) {
         pending = {};
         return;
     }
-    const int clip = game::at<int>(pending.player, kHumanPlaying);
+    const int clip = motion.clip;
     if (clip == 306 || clip == 307) {
         if (jolt_ragdoll::GripDistance(body) >= 0.f) pending.grasped = true;
         else if (pending.grasped) pending.released = true;
@@ -2004,7 +2005,7 @@ void ContinueCarEntry(float dt) {
     if (pending.finishing && !body->carExtraction) pending.released = true;
     pending.afterPull += dt;
     if (!pending.released || pending.afterPull > .6f ||
-        Len(game::ActorWorldPos(pending.player) - game::ActorWorldPos(pending.car)) > 3.f) {
+        Len(WorldPosition(pending.player) - WorldPosition(pending.car)) > 3.f) {
         pending = {};
         return;
     }
@@ -2023,17 +2024,17 @@ void ContinueCarEntry(float dt) {
 }
 
 void JoltStep(const std::vector<Ragdoll *> &jolt, float dt) {
-    void *pl = game::Player();
+    void *pl = PlayerActor();
     if (!jolt_world::Running()) {
         if (!g_cfg.enabled || !jolt_ragdoll::Enabled() || !pl) return;
         std::string err;
-        if (!jolt_world::Start(mod::Log, game::ActorWorldPos(pl), &err)) {
+        if (!jolt_world::Start(mod::Log, WorldPosition(pl), &err)) {
             static bool told;
             if (!told) { told = true; LOG("jolt: the world did not start (%s); no ragdolls until it does", err.c_str()); }
             return;
         }
     }
-    V3 pp = pl ? game::ActorWorldPos(pl) : V3{};
+    V3 pp = pl ? WorldPosition(pl) : V3{};
     if (pl) dogs::PrepareStep(dt,pp);
     static std::vector<smoke::Mover> movers;
     JoltMovers(movers);
@@ -2044,7 +2045,7 @@ void JoltStep(const std::vector<Ragdoll *> &jolt, float dt) {
     }
     for (const auto &body : g_ragdolls) {
         if (!CanChangeNativeSeat(*body) || jolt_ragdoll::SeatedCar(body.get()) ||
-            game::at<void *>(body->actor, game::kHumanVehicle)) continue;
+            HumanMotionOf(body->actor).vehicle) continue;
         const auto seat = FindOpenSeat(*body, movers, false);
         if (seat.car) jolt_ragdoll::ApproachCabin(body.get(), seat.car);
     }
@@ -2076,7 +2077,7 @@ void SampleHandoverPose(CarHandover *entry, Ragdoll *r, unsigned stage) {
     sample.age = r->age;
     sample.physical = origins[18];
     sample.drawn = snap.org[18];
-    sample.element = game::at<V3>(r->actor, r->pedestrian ? kPedPos : game::kActorPos);
+    sample.element = FromApi(r->pedestrian ? PedestrianInfo(r->actor).ped.pos : ActorInfo(r->actor).local_position);
     for (int i = 0; i < 19; ++i) sample.error = std::max(sample.error, Len(snap.org[i] - origins[i]));
     for (int i = 0; i < Ragdoll::BodyCount(); ++i) sample.fastest = std::max(sample.fastest, Len(r->BodyVel(i)));
     entry->poses[entry->poseCount++] = sample;
@@ -2131,9 +2132,9 @@ bool AtRest(Ragdoll *r, float overwritten) {
 std::unordered_set<void *> g_failed;   // bodies a ragdoll could not start on (until they live again)
 void TrackPoses(float dt) {
     std::erase_if(g_beforeHumanHit, [](const auto &entry) { return entry.second.tick != g_tick; });
-    void *pl = game::Player();
+    void *pl = PlayerActor();
     if (!pl) return;
-    V3 pp = game::ActorWorldPos(pl);
+    V3 pp = WorldPosition(pl);
     std::vector<void *> actors;
     for (void *h : g_humanList) actors.push_back(h);
     for (const MmlPedestrian &p : g_pedList) if (p.model && p.spawned) actors.push_back(p.element);
@@ -2144,7 +2145,7 @@ void TrackPoses(float dt) {
         uint8_t alive = !IsDead(h);
         V3 pos;
         if (ped) { const auto m = WorldFrame(ModelOf(h)); if (!m) continue; pos = {m[12], m[13], m[14]}; }
-        else pos = game::ActorWorldPos(h);   // (a driver's actor position is in his car's frame)
+        else pos = WorldPosition(h);   // (a driver's actor position is in his car's frame)
         V3 d = pos - pp;
         if (h != pl && Dot(d, d) > r2) continue;
         if (alive) g_failed.erase(h);
@@ -2161,8 +2162,9 @@ void TrackPoses(float dt) {
         PoseHistory &ph = g_poses[h];
         if (ph.count && !snap.SameBinding(ph.snap)) ph.count = 0;
         if (ped) {
-            const V3 position = game::at<V3>(h, kPedPos);
-            const int animation = game::at<int>(h, kPedAnimation);
+            const auto state = PedestrianInfo(h);
+            const V3 position = FromApi(state.ped.pos);
+            const int animation = state.animation;
             const bool continuous = ph.count && g_tick - ph.seen == 1 && ph.pedestrianModel == model &&
                                     animation == ph.pedestrianAnimation && dt > 1e-4f;
             const V3 velocity = continuous ? (position - ph.pedestrianPos) * (1.0f / dt) : V3{};
@@ -2340,7 +2342,7 @@ void TickBody(float dt) {
     for (size_t i = 0; i < g_ragdolls.size();) {
         Ragdoll *rd = g_ragdolls[i].get();
         // an actor freed and its memory reused by another object
-        if (!rd->pedestrian && game::at<uint32_t>(rd->actor, 0) != rd->keyVtable) {
+        if (!rd->pedestrian && ActorInfo(rd->actor).class_token != rd->keyVtable) {
             LOG("actor %p was replaced by another object, ragdoll dropped", rd->actor);
             EraseAt(i);
             continue;
@@ -2356,8 +2358,8 @@ void TickBody(float dt) {
             continue;
         }
         if (!rd->pedestrian && IsDead(rd->actor) && (rd->carExtraction || BeingPulledFromCar(rd->actor))) {
-            void *player = game::Player();
-            const int clip = player ? game::at<int>(player, kHumanPlaying) : 0;
+            void *player = PlayerActor();
+            const int clip = HumanMotionOf(player).clip;
             const bool pulling = clip == 306 || clip == 307;
             if (pulling && !rd->carExtraction) {
                 if (const void *car = jolt_ragdoll::SeatedCar(rd)) BeginPullTrace(rd, car);
@@ -2462,7 +2464,9 @@ void TickBody(float dt) {
         if (SafeApply(rd)) {
             if (headwearActive) headwear::Advance(*rd,dt);
             // the game's idea of where the body is: the actor's position or the element's, in the model's parent's space
-            game::at<V3>(rd->actor, rd->pedestrian ? kPedPos : game::kActorPos) = game::ToParentPoint(rd->Model(), rd->rootPos);
+            const auto position = ToApi(rd->rootPos);
+            if (rd->pedestrian) H->pedestrian_sync_frame_position(M, rd->actor, &position);
+            else H->actor_sync_frame_position(M, rd->actor, &position);
             i++;
         } else {
             LOG("ragdoll %p faulted while writing, dropped", rd->actor);
@@ -2578,7 +2582,7 @@ int HitFilter(void *person, int pedestrian, MmlHumanHit *hit, void *) {
             HumanBeforeHit sample{};
             if (!SafeSnapshot(person, &sample.pose)) return;
             sample.track = ReadHumanTrack(person);
-            sample.motion = ReadHumanMotion(person, sample.track.state, sample.pose.pts[Ragdoll::PELVIS]);
+            sample.motion = ReadHumanMotion(person, sample.pose.pts[Ragdoll::PELVIS]);
             sample.tick = g_tick;
             g_beforeHumanHit.insert_or_assign(person, sample);
         };
@@ -2599,11 +2603,7 @@ int HitFilter(void *person, int pedestrian, MmlHumanHit *hit, void *) {
 }
 
 int ActorType(void *a) {
-    if (!a) return -1;
-    int t = -1;
-    auto f = [&] { t = game::at<int>(a, game::kActorType); };
-    Guarded(f);
-    return t;
+    return ActorInfo(a).kind;
 }
 bool IsVehicle(void *a) { int t = ActorType(a); return t == 4 || t == 8 || t == 0x16 || t == 0x1E; }
 
@@ -2637,7 +2637,7 @@ void OnTransportModel(const MmlEvent &event) {
 
 // ---- the events
 void Tick(float dt) {
-    if (!game::g_exe || !g_cfg.enabled) return;
+    if (!g_cfg.enabled) return;
     try {
         TickBody(dt);
     } catch (const std::exception &e) {
@@ -2670,7 +2670,7 @@ void RestorePullArms() {
     const auto saved = g_pullArms;
     g_pullArms = {};
     if (!saved.model || g_freed.count(saved.model)) return;
-    void *player = game::Player();
+    void *player = PlayerActor();
     if (!player || ModelOf(player) != saved.model) return;
     for (size_t i = 0; i < std::size(saved.bones); ++i) {
         if (!saved.frame[i] || g_freed.count(saved.frame[i])) continue;
@@ -2693,7 +2693,7 @@ void SetPullRotation(int slot, void *frame, const M3 &local) {
 }
 
 void PosePullArms(const Ragdoll *driver) {
-    if (!game::Player() || g_pullArms.model) return;
+    if (!PlayerActor() || g_pullArms.model) return;
     V3 contact[2];
     const bool released = g_lastAttached.serial == driver->serial && (!driver->carExtraction ||
         (!jolt_ragdoll::SeatedCar(driver) && jolt_ragdoll::GripDistance(driver,nullptr)<0));
@@ -2708,10 +2708,10 @@ void PosePullArms(const Ragdoll *driver) {
     }
     Ragdoll::PoseSnap pose{};
     auto *row = g_pull.body == driver && !g_pull.rows.empty() && !g_pull.rows.back().drawn ? &g_pull.rows.back() : nullptr;
-    if ((!row && weight <= 0) || !SafeSnapshot(game::Player(), &pose)) return;
+    if ((!row && weight <= 0) || !SafeSnapshot(PlayerActor(), &pose)) return;
     if (row) row->nativeArms.Read(pose);
     if (weight <= 0) return;
-    g_pullArms.model = ModelOf(game::Player());
+    g_pullArms.model = ModelOf(PlayerActor());
     if (released) {
         // Fade only the correction from the last held frame. Native animation
         // continues in each joint, including after the carjack clip ends.
@@ -2872,7 +2872,7 @@ void Rendered() {
                 auto &row = g_pull.rows.back();
                 row.drawnHead = pose.pts[Ragdoll::HEAD];
                 row.drawnNose = pose.pts[Ragdoll::NOSE];
-                if (game::Player() && SafeSnapshot(game::Player(), &pose)) {
+                if (PlayerActor() && SafeSnapshot(PlayerActor(), &pose)) {
                     row.drawnArms.Read(pose);
                     if (!g_pullArms.model) row.nativeArms = row.drawnArms;
                     row.armsRecorded = true;
@@ -2937,7 +2937,7 @@ void OnHit(const MmlEvent &ev) {
             entry->damage = std::isfinite(dmg) ? dmg : 0;
             entry->hitVelocity = dir;
             auto readCar = [&] {
-                void *frame = attacker ? game::at<void *>(attacker, game::kActorFrame) : nullptr;
+                void *frame = H->actor_frame(M, attacker);
                 const auto matrix = WorldFrame(frame);
                 if (!matrix) return;
                 entry->carRight = {matrix[0], matrix[1], matrix[2]};
@@ -2997,7 +2997,7 @@ void OnHit(const MmlEvent &ev) {
     V3 at = hasPos ? pos : rd->Center();
     if (!hasPos && !car && attacker && Len(dir) > 0.5f) {
         // no place known: the part nearest the line from the attacker's chest
-        V3 from = game::at<V3>(attacker, game::kActorPos) + V3{0, 1.4f, 0};
+        V3 from = FromApi(ActorInfo(attacker).local_position) + V3{0, 1.4f, 0};
         at = rd->ClosestToLine(from, from + Norm(dir) * 200.0f);
     }
     if (blast) return;   // an explosion: its blast throws every body near it (OnExplosion, the event after the hits)
@@ -3472,7 +3472,7 @@ std::string Exec(const std::string &cmd, const std::string &args, bool *ok) {
     }
     if (cmd == "vehicle") {
         const void *car = reinterpret_cast<void *>(static_cast<uintptr_t>(strtoul(args.c_str(), nullptr, 16)));
-        return jolt_world::DescribeCar(car ? car : game::PlayerCar());
+        return jolt_world::DescribeCar(car ? car : SeatCarOf(PlayerActor()));
     }
     if (cmd == "jolt") return jolt_world::Describe() + "\n" + jolt_ragdoll::Describe();
     if (cmd == "knock") {

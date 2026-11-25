@@ -1225,3 +1225,13 @@ both builds. The verified pair is installed in Mafia10Fixes.
 Live frame metadata, lookups, hierarchy and transforms in the posing, headwear,
 scenery and vehicle code now use the shared SDK. Both labs passed 86 checks across
 the frame, joint, railway and car extraction fixtures.
+
+## 2026-11-25 — Public native motion SDK (0.1.71)
+
+The mod uses the loader's public ABI for its remaining game state, position, movement,
+wheel and prop operations. Both labs passed 90 integration checks plus the separate
+pedestrian, Motel Clark, transport shot and railway acceleration and braking
+replays. The verified binaries are installed in Mafia10Fixes. The full headwear
+replay passed in both labs, including the civil12 street shot that left the hat
+attached on the 0.1.69 baseline. The moving civil15 fixture measures its original
+forward travel requirement before the first ground contact.

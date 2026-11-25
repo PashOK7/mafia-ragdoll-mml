@@ -9,11 +9,11 @@
 #include <cstdarg>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include "core.h"
 #include "headwear.h"
 #include "dogs.h"
 #include "ragcam.h"
-#include "game_build.h"
 #include "mml/mml.h"
 #include "mod.h"
 
@@ -124,7 +124,13 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the transport and railway SDK");
         return 1;
     }
-    // the build's addresses (game_build.h: this module's own copy of the tables)
+    if (!MML_HAS(H, railway_motion_state) || !H->actor_state || !H->actor_world_position || !H->human_motion_state ||
+        !H->human_clear_fall_speed || !H->pedestrian_state || !H->pedestrian_sync_frame_position || !H->car_dynamics ||
+        !H->car_add_velocity || !H->car_wheel_index || !H->actors_list || !H->frame_world_to_parent ||
+        !H->prop_disable_shadow_receivers || !H->railway_motion_state) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the native motion SDK");
+        return 1;
+    }
     if (!MML_HAS(H, frame_pose_batch) || !H->frame_info || !H->frame_find_child || !H->frame_children ||
         !H->frame_local_scale || !H->frame_quat_from_matrix || !H->frame_pose_batch) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the frame tree and pose batch SDK");
@@ -144,9 +150,9 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the frame SDK");
         return 1;
     }
-    uintptr_t ls3d = H->module_base("LS3DF.dll");
-    if (!ls3d || !game::Detect(ls3d)) {
-        H->log(M, MML_LOG_ERROR, "not a Mafia build the ragdolls know (Game.exe %s, LS3DF.dll %s)", game::ExeName(), game::Ls3dName());
+    const std::string_view build = H->game_build();
+    if (build != "1.0" && build != "1.2") {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires Mafia 1.0 or 1.2");
         return 1;
     }
     if (!H->subscribe(M, MML_EVENT_TRANSPORT_OCCUPANT_KILL, OnEvent, nullptr) ||

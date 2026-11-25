@@ -30,6 +30,25 @@ def check(game):
         assert 0 <= end - begin <= 4096
         return [p for (p,) in struct.iter_unpack('<I', read(begin, end - begin))] if end > begin else []
 
+    def drawn_poses(expected):
+        deadline = time.monotonic() + 12
+        occupants = {}
+        while time.monotonic() < deadline:
+            occupants = {int(o['model'], 16): o for o in game.call('ragdoll.state')['occupants']}
+            if all(m in occupants and occupants[m]['age'] >= 3 and
+                   0 <= occupants[m]['drawn_neck_error'] < .15 for m in expected.values()):
+                break
+            time.sleep(.1)
+        for role, model in expected.items():
+            assert model in occupants, (role, hex(model), [hex(m) for m in occupants])
+            body = occupants[model]
+            assert body['age'] >= 3 and all(math.isfinite(v) for v in body['head'] + body['pelvis']), body
+            assert body['kind'] == ('rail_passenger' if role.endswith('passenger') else role), body
+            assert body['carriage'] == int(role == 'train_passenger'), body
+            assert 0 <= body['drawn_neck_error'] < .15, body
+            print(game.build, role, body['age'], body['drawn_neck_error'])
+        return occupants
+
     seq = game.call('events.since', limit=1)['latest']
     targets = {}
     player = game.player()['pos']
@@ -53,6 +72,15 @@ def check(game):
         assert read(car + (0x2131 if v12 else 0x2071), 1)[0]
         targets['traffic_driver'] = model
         break
+
+    assert 'traffic_driver' in targets, 'no eligible traffic driver'
+    # Observe the road model in its own view while it is present. The other
+    # transport roles can be far outside this car's camera and stream radius.
+    game.call('camera.set', follow=hex(car), eye=[3, 2, -5], at=[0, .5, 0])
+    try:
+        drawn_poses({'traffic_driver': targets['traffic_driver']})
+    finally:
+        game.call('camera.release')
 
     rails = sorted((a for a in game.call('actors') if a['type'] == 8),
                    key=lambda a: math.dist(a['pos'], player))
@@ -90,21 +118,7 @@ def check(game):
 
     # Keep observing past the native death clip. Its terminal states differ for
     # passengers and the driver. Ask for a post-draw bone sample at each poll.
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        occupants = {int(o['model'], 16): o for o in game.call('ragdoll.state')['occupants']}
-        if all(m in occupants and occupants[m]['age'] >= 3 and
-               0 <= occupants[m]['drawn_neck_error'] < .15 for m in targets.values()):
-            break
-        time.sleep(.1)
-    for role, model in targets.items():
-        assert model in occupants, (role, hex(model), [hex(m) for m in occupants])
-        body = occupants[model]
-        assert body['age'] >= 3 and all(math.isfinite(v) for v in body['head'] + body['pelvis']), body
-        assert body['kind'] == ('rail_passenger' if role.endswith('passenger') else role), body
-        assert body['carriage'] == int(role == 'train_passenger'), body
-        assert 0 <= body['drawn_neck_error'] < .15, body
-        print(game.build, role, body['age'], body['drawn_neck_error'])
+    occupants = drawn_poses({role: model for role, model in targets.items() if role != 'traffic_driver'})
 
     def float_bits(value):
         return struct.unpack('<I', struct.pack('<f', value))[0]
@@ -159,10 +173,12 @@ def check(game):
                     distance = .42
                 after = fire([v - distance * d for v, d in zip(head, direction)], direction)
                 impacts = after['corpse_hits'] - before['corpse_hits']
-                assert impacts == int(not through_floor), (role, through_floor, hex(model), impacts, after['last_bullet'])
-                if impacts:
-                    hit = after['last_bullet']
-                    assert int(hit['actor'], 16) == model and hit['part'] >= 0 and hit['local_dv'] > 0, hit
+                hit = after['last_bullet']
+                # A ray rejected by this carriage can still reach another native body.
+                reached_target = bool(impacts and hit and int(hit['actor'], 16) == model)
+                assert reached_target == (not through_floor), (role, through_floor, hex(model), impacts, hit)
+                if reached_target:
+                    assert impacts == 1 and hit['part'] >= 0 and hit['local_dv'] > 0, hit
                     print(game.build, role, 'floor blocked, exposed hit', hit['part'], hit['local_dv'])
     finally:
         game.call('state.time', scale=scale)

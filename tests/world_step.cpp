@@ -220,6 +220,12 @@ int main() {
         if (out) std::copy_n(input, std::min(cap, 2), out);
         return 2;
     };
+    host.frame_parent = [](MmlMod *, void *) -> void * { return nullptr; };
+    host.frame_info = [](MmlMod *, void *frame, MmlFrameInfo *out) {
+        if (!frame || !out || out->size < sizeof *out) return 0;
+        *out = {sizeof *out, 1, "fixture", {1, 0, 0, 0}};
+        return 1;
+    };
     host.world_water = [](MmlMod *, const float *, MmlWater *w) { w->height = 0; return 1; };
     mod::H = &host;
     scenery::SetFocus(scenery::kRagdoll, {-5,-5,-5}, {5,5,5});

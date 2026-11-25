@@ -4,11 +4,40 @@
 #include <string>
 #include <vector>
 #include "mml/mml.h"
+#include "mml/game/mathx.h"
 
 namespace mod {
 extern const MmlHost *H;
 extern MmlMod *M;
 
+inline V3 FromApi(MmlVec3 value) { return {value.x, value.y, value.z}; }
+inline MmlVec3 ToApi(V3 value) { return {value.x, value.y, value.z}; }
+inline void *PlayerActor() { return H->human_player(M); }
+inline MmlActorState ActorInfo(void *actor) {
+    MmlActorState state{sizeof(MmlActorState), -1};
+    H->actor_state(M, actor, &state);
+    return state;
+}
+inline V3 WorldPosition(void *actor) {
+    MmlVec3 position{};
+    H->actor_world_position(M, actor, &position);
+    return FromApi(position);
+}
+inline MmlHumanMotionState HumanMotionOf(void *human, uint32_t flags = 0) {
+    MmlHumanMotionState state{sizeof(MmlHumanMotionState)};
+    H->human_motion_state(M, human, flags, &state);
+    return state;
+}
+inline MmlPedestrianState PedestrianInfo(void *element) {
+    MmlPedestrianState state{sizeof(MmlPedestrianState)};
+    H->pedestrian_state(M, element, &state);
+    return state;
+}
+inline MmlCarDynamics CarMotionOf(void *car) {
+    MmlCarDynamics state{sizeof(MmlCarDynamics)};
+    H->car_dynamics(M, car, &state);
+    return state;
+}
 inline MmlFrameInfo FrameInfo(void *frame) {
     MmlFrameInfo info{sizeof(MmlFrameInfo)};
     H->frame_info(M, frame, &info);

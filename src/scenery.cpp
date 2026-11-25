@@ -19,7 +19,6 @@
 #include <memory>
 #include <unordered_map>
 #include "mod.h"
-#include "game.h"
 #include "headwear.h"
 
 using namespace mod;

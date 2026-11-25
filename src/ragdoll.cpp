@@ -1,6 +1,5 @@
 #include "ragdoll.h"
 #include "anatomy.h"
-#include "game.h"
 #include "collision.h"
 #include "impact.h"
 #include "mod.h"

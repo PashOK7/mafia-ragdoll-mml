@@ -55,6 +55,12 @@ def check(game):
     def experiment(train, name, physics, braking):
         game.call('state.time', scale=1)
         game.tool('restore', load=save)
+        candidate = next(rails(train, name), None)
+        deadline = time.monotonic() + 10
+        while candidate is None and time.monotonic() < deadline:
+            game.sleep(100)
+            candidate = next(rails(train, name), None)
+        assert candidate is not None, (game.build, name, 'restored passenger has not streamed in')
         game.call('state.time', scale=0)
         if physics:
             game.call('mod.load', id='ragdoll')
@@ -63,7 +69,7 @@ def check(game):
             mods = game.call('mods.list')
             if any(mod['id']=='ragdoll' and mod['loaded'] for mod in mods):
                 game.call('mod.unload', id='ragdoll')
-        a, carrier, rider, model = next(rails(train,name))
+        a, carrier, rider, model = candidate
         fx, _, fz = a['facing']
         near = [a['pos'][0]+12*fz, a['pos'][1]+2, a['pos'][2]-12*fx]
         game.call('world.teleport', to=near)

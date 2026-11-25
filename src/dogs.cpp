@@ -6,7 +6,6 @@
 #include <vector>
 #include "dogs.h"
 #include "fmt.h"
-#include "game.h"
 #include "impact.h"
 #include "jolt_world.h"
 #include "articulation.h"
@@ -678,12 +677,16 @@ void BeginRecovery(void *actor,Dog &dog) {
     if (jolt_world::WaterAt(centre.x,centre.y,centre.z,&waterHeight,nullptr,nullptr) &&
         waterHeight>world.y+.10f) return;
 
-    const V3 position=game::ToParentPoint(dog.model,world);
     const V3 chest=jolt_world::ToWorld(Vec(jolt_world::Bodies().GetPosition(dog.body->GetBodyID(1))));
-    const V3 towardsChest=game::ToParentPoint(dog.model,chest)-game::ToParentPoint(dog.model,centre);
+    const auto groundWorld = Api(world), chestWorld = Api(chest), centreWorld = Api(centre);
+    MmlVec3 at{}, chestLocal{}, centreLocal{};
+    if (!mod::H->frame_world_to_parent(mod::M, dog.model, &groundWorld, &at) ||
+        !mod::H->frame_world_to_parent(mod::M, dog.model, &chestWorld, &chestLocal) ||
+        !mod::H->frame_world_to_parent(mod::M, dog.model, &centreWorld, &centreLocal)) return;
+    const V3 towardsChest = Vec(chestLocal) - Vec(centreLocal);
     MmlDogState state{};
     if (!NativeDog(actor, state)) return;
-    const MmlVec3 at = Api(position), facing = Api(Norm({towardsChest.x, 0, towardsChest.z}, Vec(state.local_facing)));
+    const MmlVec3 facing = Api(Norm({towardsChest.x, 0, towardsChest.z}, Vec(state.local_facing)));
     if (!mod::H->dog_place(mod::M, actor, &at, &facing)) return;
     Apply(dog);
     for (int i=0;i<BoneCount;++i) dog.recoverFrom[i]=LocalPose(dog.frames[i]);
@@ -732,9 +735,14 @@ void OnHit(void *actor, const MmlDogHit &hit) {
 
 void PrepareStep(float dt,const V3 &player) {
     ++tick;
-    std::vector<void *> actors;
-    game::ListActors(&actors);
-    for (void *actor:actors) {
+    static std::vector<void *> actors(32);
+    int count = mod::H->actors_list(mod::M, MML_ACTOR_DOG, actors.data(), static_cast<int>(actors.size()));
+    if (count > static_cast<int>(actors.size())) {
+        actors.resize(count);
+        count = mod::H->actors_list(mod::M, MML_ACTOR_DOG, actors.data(), static_cast<int>(actors.size()));
+    }
+    for (int i = 0; i < count && i < static_cast<int>(actors.size()); ++i) {
+        void *actor = actors[i];
         MmlDogState state{};
         if (!NativeDog(actor, state) || !(state.flags & MML_DOG_MODEL_VISIBLE)) continue;
         void *model = state.model;
@@ -743,7 +751,7 @@ void PrepareStep(float dt,const V3 &player) {
             Remove(found->second);
             tracked.erase(found);
         }
-        if (Len(game::ActorWorldPos(actor)-player)>65.f && !tracked.contains(actor)) continue;
+        if (Len(mod::WorldPosition(actor)-player)>65.f && !tracked.contains(actor)) continue;
         auto &dog=tracked[actor];
         if (dog.seen==tick) continue;
         dog.seen=tick;
@@ -788,7 +796,7 @@ void PrepareStep(float dt,const V3 &player) {
             continue;
         }
         if (!dog.captured || (!dog.body && !restoring &&
-            Len(game::ActorWorldPos(actor)-dog.pose.world[Pelvis].pos)>2.f)) {
+            Len(mod::WorldPosition(actor)-dog.pose.world[Pelvis].pos)>2.f)) {
             // A teleported actor can be hit before another living pose was sampled.
             // Use the model at contact and discard velocity from the old location.
             dog.pose=Capture(dog);

@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
-#include "game.h"
 #include "mod.h"
 
 using namespace mod;
@@ -54,7 +53,7 @@ template <class F> bool Guarded(F &f) {
 }
 
 bool CarPose(void *car, V3 *t, V3 ax[3]) {
-    void *frame = game::at<void *>(car, game::kActorFrame);
+    void *frame = H->actor_frame(M, car);
     if (!frame) return false;
     const auto m = WorldFrame(frame);
     if (!m) return false;
@@ -99,14 +98,7 @@ bool DoorPoseChanged(const CarBody &body, V3 origin, const V3 *axes) {
 }
 
 uint32_t NativeWheel(void *car, void *visual) {
-    if (game::at<int>(car, game::kActorType) != kCar) return 0;
-    game::Car native(car);
-    for (int i = 0; i < native.WheelCount() && i < 32; ++i) {
-        void *wheel = native.Wheel(i);
-        if (wheel && game::at<void *>(wheel, game::kWheelFrame) == visual)
-            return static_cast<uint32_t>(i + 1);
-    }
-    return 0;
+    return static_cast<uint32_t>(H->car_wheel_index(M, car, visual) + 1);
 }
 
 bool Unfit(const std::vector<V3> &p) {
@@ -127,7 +119,7 @@ bool Unfit(const std::vector<V3> &p) {
 
 const CarBody *Body(void *car) {
     void *root = nullptr;
-    auto r = [&] { root = game::at<void *>(car, game::kActorFrame); };
+    auto r = [&] { root = H->actor_frame(M, car); };
     if (!Guarded(r) || !root) return nullptr;
     CarBody &cached = g_bodies[car];
     const auto now = GetTickCount64();
@@ -216,10 +208,7 @@ const CarBody *Body(void *car) {
 }
 
 int TypeOf(void *a) {
-    int t = -1;
-    auto f = [&] { t = game::at<int>(a, game::kActorType); };
-    Guarded(f);
-    return t;
+    return ActorInfo(a).kind;
 }
 
 } // namespace
@@ -281,11 +270,7 @@ bool MoverOf(void *car, smoke::Mover *out) {
     m.shapeVersion = body->version;
     m.hullIsTriangles = true;
     // a car's mass is C_car's field; a tram (type 8) is another class: kinematic, with its exact mesh
-    float mass = 0;
-    if (TypeOf(car) == kCar) {
-        auto f = [&] { mass = game::at<float>(static_cast<uint8_t *>(car) + game::Exe().vehicle, game::Exe().vehMass); };
-        Guarded(f);
-    }
+    const float mass = TypeOf(car) == kCar ? CarMotionOf(car).mass : 0.f;
     m.mass = mass > 300.0f && mass < 20000.0f ? mass : 0.0f;
     m.hullAsMesh = m.mass == 0.0f;
     *out = m;
