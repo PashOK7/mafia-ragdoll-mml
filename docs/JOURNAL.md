@@ -1205,3 +1205,11 @@ has the verified pair, with backup `mml/backup-dog-sdk-34dc4851db4542fd86441b240
 
 Railway passengers, dogs, headwear and physical body posing use the shared frame SDK.
 Both labs passed the railway recovery and per-view visibility tests.
+
+## 2026-11-25 — Pedestrian motion SDK (0.1.68)
+
+The loader supplies the scoped dodge and vehicle collision corrections and paired car
+impact observations. The mod still chooses which pedestrians to correct and captures
+their physical handover. The railway shot path also checks the native carriage floor
+when the visual shell leaves a seam. Both labs passed the dodge, pose handover and
+transport shot replays. The installed pair and prior files were verified in Mafia10Fixes.

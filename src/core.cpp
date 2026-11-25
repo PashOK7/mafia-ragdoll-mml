@@ -45,7 +45,6 @@
 #include "ragdoll.h"
 #include "scenery.h"
 #include "vehicles.h"
-#include "pedestrian_position.h"
 #include "mml/path.h"
 
 using namespace mod;
@@ -139,6 +138,7 @@ struct PedestrianSample {
 struct CarHandover {
     void *actor = nullptr, *model = nullptr;
     unsigned serial = 0, tick = 0;
+    uint32_t impactId = 0;
     int animation = -1;
     bool preHitPose = false;
     bool open = false, captured = false, started = false, history = false, committed = false, stepped = false;
@@ -1310,6 +1310,22 @@ void StartOccupant(Occupant o,const smoke::Mover *railMover=nullptr) {
     g_occupants.push_back(std::move(o));
 }
 
+bool TransportBlocksShot(const Occupant &o, V3 origin, V3 point) {
+    const bool seated = jolt_ragdoll::SeatedCar(o.body.get()) != nullptr;
+    if (jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, origin, point, seated)) return true;
+    if (!seated || !o.rail || point.y <= origin.y) return false;
+
+    // The native carriage floor can cover a seam in the visual mesh. Use the
+    // same local collision grid that supports the game's walking passengers.
+    Cabin cabin;
+    if (!cabin.Open(o.carrier, o.carriage)) return false;
+    const V3 start = cabin.Local(point), end = cabin.Local(origin);
+    if (start.y <= end.y) return false;
+    const MmlVec3 from{start.x, start.y, start.z}, to{end.x, end.y, end.z};
+    MmlVec3 hit{}, normal{};
+    return H->railway_cabin_ray(M, o.carrier, o.carriage, &from, &to, &hit, &normal) && normal.y > .5f;
+}
+
 void ApplyTransportShot(const MmlTransportShot &shot) {
     const V3 from{shot.origin.x, shot.origin.y, shot.origin.z}, dir{shot.direction.x, shot.direction.y, shot.direction.z};
     if (!g_cfg.enabled || !g_cfg.bullets || shot.human_hit || Len(dir) <= 1e-5f) return;
@@ -1332,7 +1348,7 @@ void ApplyTransportShot(const MmlTransportShot &shot) {
         }
         const float distance = Len(candidate - from);
         if (distance >= closest) continue;
-        if (!created && jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, from, candidate)) continue;
+        if (!created && TransportBlocksShot(o, from, candidate)) continue;
         target = o.body.get();
         point = candidate;
         part = segment;
@@ -1364,8 +1380,7 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
         if (Len(hip - nearest) > 2.0f) continue;
         V3 contact{};
         const int part = jolt_ragdoll::ShotPart(o.body.get(), from, axis * limit, &contact);
-        if (part < 0 || jolt_ragdoll::CabinBlocksShot(o.rail ? o.frame : o.carrier, origin, contact,
-                jolt_ragdoll::SeatedCar(o.body.get()) != nullptr)) continue;
+        if (part < 0 || TransportBlocksShot(o, origin, contact)) continue;
         limit = Len(contact - from);
         *hit = {limit, TransportBody, reinterpret_cast<uintptr_t>(o.model), part};
     }
@@ -2515,203 +2530,78 @@ void TickBody(float dt) {
 // ---- pedestrian dodge: keep the native car sweep and hit aligned with the current model. The movement
 // sweep inside the pedestrian's own tick also needs the previously accepted root, as it otherwise tests
 // the entire dodge from its clip origin again and can send the pedestrian back to a car behind him.
-using PedTickFn = void(__fastcall *)(void *, void *, int);
-using PedStepSweepFn = void *(__stdcall *)(const V3 *, const V3 *, float, V3 *, V3 *, int, int);
-PedTickFn oPedTick;
-PedStepSweepFn oPedStepSweep;
-unsigned g_dodgeStepSweeps;
+unsigned g_dodgeStepSweeps, g_dodgeFixes;
 
-struct PedTickScope {
-    void *element, *model;
-    V3 accepted;
-};
-thread_local const PedTickScope *g_pedTick;
-
-uintptr_t PedTickAddress() {
-    // pedStepReturn1 is at the same offset in C_traffic_element::Tick in both builds.
-    return game::Exe().pedStepReturn1 ? game::Exe().pedStepReturn1 - 0x949 : 0;
-}
-
-bool IsDodge(int animation) { return animation >= 0x142 && animation <= 0x149; }
-
-void __fastcall hkPedTick(void *element, void *edx, int dt) {
-    const auto *parent = g_pedTick;
-    const PedTickScope step{element, game::at<void *>(element, kPedModel), game::at<V3>(element, kPedPos)};
-    g_pedTick = &step;
-    __try { oPedTick(element, edx, dt); }
-    __finally { g_pedTick = parent; }
-}
-
-void *__stdcall hkPedStepSweep(const V3 *start, const V3 *delta, float radius, V3 *at, V3 *normal, int moving, int stat) {
-    const auto &x = game::Exe();
-    const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    const PedTickScope *step = g_pedTick;
-    if (!step || (caller != x.pedStepReturn1 && caller != x.pedStepReturn2) ||
-        !IsDodge(game::at<int>(step->element, kPedAnimation)) ||
-        step->model != game::at<void *>(step->element, kPedModel) ||
-        !g_cfg.enabled || !g_cfg.carKnockdown)
-        return oPedStepSweep(start, delta, radius, at, normal, moving, stat);
-
-    // The engine's destination and collision response stay native. Move the start and shorten the delta
-    // by the same amount. TestSphereB returns a world-space stopping point and the caller feeds its
-    // difference from the proposed element position back into the animation's track offset.
-    const V3 offset = step->accepted - game::at<V3>(step->element, 0x34);
-    if (!FinitePoint(offset)) return oPedStepSweep(start, delta, radius, at, normal, moving, stat);
-    const V3 previous = *start + offset, remaining = *delta - offset;
+int PedMotionFilter(int phase, const MmlPedMotion *ped, void *) {
+    if (!g_cfg.enabled || !g_cfg.carKnockdown) return 0;
+    if (phase != MML_PED_STEP_SWEEP) return 1;
+    if (ped->animation < 0x142 || ped->animation > 0x149) return 0;
     ++g_dodgeStepSweeps;
-    if (Dot(remaining, remaining) < 1e-10f) return nullptr;
-    return oPedStepSweep(&previous, &remaining, radius, at, normal, moving, stat);
+    return 1;
 }
 
-using PedCarSweepFn = char(__fastcall *)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                         uint32_t, uint32_t, uint32_t);
-using PedCarHitFn = char(__fastcall *)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void *);
-PedCarSweepFn oPedCarSweep;
-PedCarHitFn oPedCarHit;
-unsigned g_dodgeFixes;
-struct PedSweepScope {
-    std::vector<PedestrianPositionSwap> *swaps;
-    PedSweepScope *parent;
-};
-PedSweepScope *g_pedSweep;
-
-void RestorePedPositions(const std::vector<PedestrianPositionSwap> &swaps) {
-    for (const auto &swap : swaps) {
-        auto restore = [&] { swap.Restore(game::at<void *>(swap.element, kPedModel),
-                                          game::at<V3>(swap.element, kPedPos)); };
-        Guarded(restore);
-    }
-}
-
-bool CommitPedPosition(uint8_t *element, void *model, V3 *before) {
-    bool committed = false;
-    for (auto *scope = g_pedSweep; scope; scope = scope->parent) {
-        for (auto &swap : *scope->swaps) {
-            if (swap.element != element || swap.model != model) continue;
-            *before = swap.before;
-            swap.committed = true;
-            committed = true;
+void PedImpact(const MmlPedCarImpact *impact, void *) {
+    const auto &ped = impact->ped;
+    if (impact->after) {
+        for (auto &trace : g_handovers) {
+            if (!trace.open || trace.impactId != impact->id) continue;
+            trace.open = false;
+            trace.elementAfter = {ped.position.x, ped.position.y, ped.position.z};
+            TracePedestrian(trace, TrajectoryStage::AfterHit, GetTickCount64());
+            PersistTrajectory(trace);
+            break;
         }
+        return;
     }
-    return committed;
-}
+    if (!g_cfg.enabled) return;
 
-char RunPedCarSweep(void *self, void *edx, const uint32_t *args,
-                    std::vector<PedestrianPositionSwap> &swaps) {
-    PedSweepScope scope{&swaps, g_pedSweep};
-    g_pedSweep = &scope;
-    __try {
-        return oPedCarSweep(self, edx, args[0], args[1], args[2], args[3], args[4],
-                           args[5], args[6], args[7], args[8], args[9]);
-    } __finally {
-        g_pedSweep = scope.parent;
-        RestorePedPositions(swaps);
+    ListPeople();
+    void *e = ped.element;
+    void *model = ped.model;
+    const V3 before{ped.position.x, ped.position.y, ped.position.z};
+    const V3 at{ped.model_position.x, ped.model_position.y, ped.model_position.z};
+    CarHandover *trace;
+    trace = &g_handovers[g_handoverCount++ % g_handovers.size()];
+    *trace = {};
+    trace->impactId = impact->id;
+    trace->serial = g_handoverCount;
+    trace->tick = g_tick;
+    trace->animation = ped.animation;
+    trace->actor = e;
+    trace->model = model;
+    trace->elementBefore = before;
+    trace->modelBefore = at;
+    trace->committed = impact->applied_to_sweep != 0;
+    trace->captured = SafeSnapshot(e, &trace->beforePose);
+    trace->traceStart = GetTickCount64();
+    if (trace->captured) trace->pelvisFrame = trace->beforePose.frames[18];
+    Watch(model);
+    if (trace->pelvisFrame) Watch(trace->pelvisFrame);
+    const auto drawn = g_lastDrawn.find(e);
+    if (trace->captured && drawn != g_lastDrawn.end() && drawn->second.model == model &&
+        g_tick - drawn->second.tick <= 2 &&
+        std::equal(std::begin(drawn->second.pose.frames), std::end(drawn->second.pose.frames),
+                   std::begin(trace->beforePose.frames))) {
+        trace->lastDrawnCaptured = true;
+        trace->lastDrawnTick = drawn->second.tick;
+        trace->lastDrawnPelvis = drawn->second.pose.org[18];
+        trace->lastDrawnRoot = drawn->second.pose.org[19];
+        auto &previous = trace->trajectory[trace->trajectoryCount++];
+        previous.ms = drawn->second.ms;
+        previous.tick = drawn->second.tick;
+        previous.stage = TrajectoryStage::PreviousWorldDraw;
+        previous.root = trace->lastDrawnRoot;
+        previous.pelvis = trace->lastDrawnPelvis;
+        previous.hasPelvis = true;
+        previous.hasElement = false;
+        for (int i = 0; i < Ragdoll::COUNT; ++i)
+            trace->lastDrawnGap = std::max(trace->lastDrawnGap,
+                Len(drawn->second.pose.pts[i] - trace->beforePose.pts[i]));
     }
-}
-
-bool ModelPosition(uint8_t *e, V3 *out) {
-    void *model = game::at<void *>(e, kPedModel);
-    if (!model) return false;
-    const float *m = game::WorldMatrix(model);
-    if (!m) return false;
-    *out = {m[12], m[13], m[14]};
-    return true;
-}
-void SwapToModels(std::vector<PedestrianPositionSwap> &swaps) {
-    for (const MmlPedestrian &p : g_pedList) {
-        uint8_t *e = static_cast<uint8_t *>(p.element);
-        V3 at;
-        if (!e[kPedActive] || !ModelPosition(e, &at)) continue;
-        V3 &pos = game::at<V3>(e, kPedPos);
-        if (Len(at - pos) < 0.05f) continue;
-        swaps.push_back({e, game::at<void *>(e, kPedModel), pos, at});
-        pos = at;
-    }
-}
-char __fastcall hkPedCarSweep(void *self, void *edx, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6,
-                              uint32_t a7, uint32_t a8, uint32_t a9, uint32_t a10) {
-    if (!g_cfg.enabled || !g_cfg.carKnockdown || H->mission_state() == MML_MISSION_LOADING)
-        return oPedCarSweep(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
-    std::vector<PedestrianPositionSwap> swaps;
-    auto f = [&] { SwapToModels(swaps); };
-    if (!Guarded(f)) {
-        RestorePedPositions(swaps);
-        swaps.clear();
-    }
-    const uint32_t args[] = {a1, a2, a3, a4, a5, a6, a7, a8, a9, a10};
-    return RunPedCarSweep(self, edx, args, swaps);
-}
-char __fastcall hkPedCarHit(void *self, void *edx, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, void *model) {
-    CarHandover *trace = nullptr;
-    unsigned serial = 0;
-    if (g_cfg.enabled && model && H->mission_state() != MML_MISSION_LOADING) {
-        auto f = [&] {
-            // A traffic element may have spawned or changed model since the previous mod tick.
-            ListPeople();
-            for (const MmlPedestrian &p : g_pedList) {
-                if (p.model != model) continue;
-                uint8_t *e = static_cast<uint8_t *>(p.element);
-                V3 at;
-                if (!ModelPosition(e, &at)) return;
-                V3 &pos = game::at<V3>(e, kPedPos);
-                V3 before = pos;
-                const bool correctPosition = g_cfg.enabled && g_cfg.carKnockdown;
-                const bool committed = correctPosition && CommitPedPosition(e, model, &before);
-                trace = &g_handovers[g_handoverCount++ % g_handovers.size()];
-                *trace = {};
-                serial = trace->serial = g_handoverCount;
-                trace->tick = g_tick;
-                trace->animation = game::at<int>(e, kPedAnimation);
-                trace->actor = e;
-                trace->model = model;
-                trace->elementBefore = before;
-                trace->modelBefore = at;
-                trace->committed = committed;
-                trace->captured = SafeSnapshot(e, &trace->beforePose);
-                trace->traceStart = GetTickCount64();
-                if (trace->captured) trace->pelvisFrame = trace->beforePose.frames[18];
-                Watch(model);
-                if (trace->pelvisFrame) Watch(trace->pelvisFrame);
-                const auto drawn = g_lastDrawn.find(e);
-                if (trace->captured && drawn != g_lastDrawn.end() && drawn->second.model == model &&
-                    g_tick - drawn->second.tick <= 2 &&
-                    std::equal(std::begin(drawn->second.pose.frames), std::end(drawn->second.pose.frames),
-                               std::begin(trace->beforePose.frames))) {
-                    trace->lastDrawnCaptured = true;
-                    trace->lastDrawnTick = drawn->second.tick;
-                    trace->lastDrawnPelvis = drawn->second.pose.org[18];
-                    trace->lastDrawnRoot = drawn->second.pose.org[19];
-                    auto &previous = trace->trajectory[trace->trajectoryCount++];
-                    previous.ms = drawn->second.ms;
-                    previous.tick = drawn->second.tick;
-                    previous.stage = TrajectoryStage::PreviousWorldDraw;
-                    previous.root = trace->lastDrawnRoot;
-                    previous.pelvis = trace->lastDrawnPelvis;
-                    previous.hasPelvis = true;
-                    previous.hasElement = false;
-                    for (int i = 0; i < Ragdoll::COUNT; ++i)
-                        trace->lastDrawnGap = std::max(trace->lastDrawnGap,
-                            Len(drawn->second.pose.pts[i] - trace->beforePose.pts[i]));
-                }
-                trace->open = true;
-                TracePedestrian(*trace, TrajectoryStage::BeforeHit, trace->traceStart);
-                if (correctPosition && Len(at - before) > 0.3f && g_dodgeFixes++ < 50)
-                    LOG("pedestrian %p car hit uses its model position (native offset %.3f m)", e, Len(at - before));
-                if (correctPosition) pos = at;
-                return;
-            }
-        };
-        Guarded(f);
-    }
-    const char result = oPedCarHit(self, edx, a1, a2, a3, a4, a5, model);
-    if (trace && trace->serial == serial) {
-        trace->open = false;
-        auto read = [&] { trace->elementAfter = game::at<V3>(trace->actor, kPedPos); };
-        Guarded(read);
-        TracePedestrian(*trace, TrajectoryStage::AfterHit, GetTickCount64());
-        PersistTrajectory(*trace);
-    }
-    return result;
+    trace->open = true;
+    TracePedestrian(*trace, TrajectoryStage::BeforeHit, trace->traceStart);
+    if (g_cfg.carKnockdown && Len(at - before) > 0.3f && g_dodgeFixes++ < 50)
+        LOG("pedestrian %p car hit uses its model position (native offset %.3f m)", e, Len(at - before));
 }
 
 // ---- a bullet in a corpse: the mod's (the game's Hit would run a living person's hit logic on him; a dead
@@ -2763,17 +2653,9 @@ bool NativeBlastFall(void *human, float damage) {
     return (anim.playing >= 106 && anim.playing <= 108) || anim.playing == 114;
 }
 
-void Hooks() {
-    const game::ExeBuild &x = game::Exe();
-    bool a = x.pedCarSweep && H->hook(M, x.pedCarSweep, reinterpret_cast<void *>(&hkPedCarSweep), reinterpret_cast<void **>(&oPedCarSweep));
-    bool b = x.pedCarHit && H->hook(M, x.pedCarHit, reinterpret_cast<void *>(&hkPedCarHit), reinterpret_cast<void **>(&oPedCarHit));
-    LOG("ragdoll: pedestrian car sweep and hit correction: %s", a && b ? "on" : "not known for this build");
-    const uintptr_t tick = PedTickAddress();
-    const bool tickHook = tick && x.sphereSweep && H->hook(M, tick, reinterpret_cast<void *>(&hkPedTick), reinterpret_cast<void **>(&oPedTick));
-    const bool stepHook = tickHook && H->hook(M, x.sphereSweep, reinterpret_cast<void *>(&hkPedStepSweep),
-                                              reinterpret_cast<void **>(&oPedStepSweep));
-    if (tickHook && !stepHook) H->unhook(M, tick);
-    LOG("ragdoll: pedestrian dodge movement sweep: %s", stepHook ? "on" : "unavailable");
+bool PedestrianMotion(bool enabled) {
+    const MmlPedMotionProvider provider{sizeof(MmlPedMotionProvider), PedMotionFilter, PedImpact, nullptr};
+    return H->ped_motion_provider(M, enabled ? &provider : nullptr) != 0;
 }
 
 } // namespace
@@ -3445,7 +3327,7 @@ bool Start() {
     Settings();
     const MmlProjectileProvider projectiles{sizeof projectiles, QueryProjectile, ImpactProjectile, ProjectileExclusions};
     if (!H->projectile_trace(M, &projectiles, nullptr)) return false;
-    Hooks();
+    if (!PedestrianMotion(true)) LOG("ragdoll: pedestrian motion SDK unavailable");
     H->hit_filter(M, HitFilter, nullptr);
     const int mission = H->mission_state();
     if (g_cfg.enabled && (mission == MML_MISSION_RUNNING || mission == MML_MISSION_PAUSED))
@@ -3546,9 +3428,7 @@ std::string Exec(const std::string &cmd, const std::string &args, bool *ok) {
         bool native = args.find("\"native\"") != std::string::npos;
         bool fixed = args.find("\"fixed\"") != std::string::npos;
         if (native == fixed) { *ok = false; return "dodge: mode must be native or fixed"; }
-        const game::ExeBuild &x = game::Exe();
-        for (uintptr_t at : {x.pedCarSweep, x.pedCarHit, PedTickAddress(), x.sphereSweep}) if (at) H->unhook(M, at);
-        if (fixed) Hooks();
+        if (!PedestrianMotion(fixed)) { *ok = false; return "pedestrian motion SDK rejected the change"; }
         return native ? "{\"mode\":\"native\"}" : "{\"mode\":\"fixed\"}";
     }
     if (cmd == "start") {   // a ragdoll on someone alive (a puppet: no death; `drop` gives him back)

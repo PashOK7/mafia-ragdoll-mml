@@ -32,11 +32,18 @@ def check(game):
 
     seq = game.call('events.since', limit=1)['latest']
     targets = {}
+    player = game.player()['pos']
+    traffic = []
     for record in roster(0x63D848 if v12 else 0x6561A0):
         if not record or not read(record, 1)[0]:
             continue
         car, model = word(record + 12), word(record + 28)
         if not car or not model or read(car + (0x2131 if v12 else 0x2071), 1)[0]:
+            continue
+        traffic.append((math.dist(player, struct.unpack('<3f', read(car + 0x24, 12))), record, car, model))
+    for _, record, car, model in sorted(traffic):
+        # The traffic manager can retire a car while the bridge samples the roster.
+        if not read(record, 1)[0] or word(record + 12) != car or word(record + 28) != model:
             continue
         params = dict(at=hex(0x4BADD0 if v12 else 0x506C00), conv='fastcall', ret='void')
         # Hitting the vehicle frame is not a kill of the occupant.
@@ -47,7 +54,6 @@ def check(game):
         targets['traffic_driver'] = model
         break
 
-    player = game.player()['pos']
     rails = sorted((a for a in game.call('actors') if a['type'] == 8),
                    key=lambda a: math.dist(a['pos'], player))
     for rail in rails:
@@ -92,6 +98,7 @@ def check(game):
             break
         time.sleep(.1)
     for role, model in targets.items():
+        assert model in occupants, (role, hex(model), [hex(m) for m in occupants])
         body = occupants[model]
         assert body['age'] >= 3 and all(math.isfinite(v) for v in body['head'] + body['pelvis']), body
         assert body['kind'] == ('rail_passenger' if role.endswith('passenger') else role), body
@@ -152,7 +159,7 @@ def check(game):
                     distance = .42
                 after = fire([v - distance * d for v, d in zip(head, direction)], direction)
                 impacts = after['corpse_hits'] - before['corpse_hits']
-                assert impacts == int(not through_floor), (role, through_floor, impacts, after['last_bullet'])
+                assert impacts == int(not through_floor), (role, through_floor, hex(model), impacts, after['last_bullet'])
                 if impacts:
                     hit = after['last_bullet']
                     assert int(hit['actor'], 16) == model and hit['part'] >= 0 and hit['local_dv'] > 0, hit

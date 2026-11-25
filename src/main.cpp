@@ -125,6 +125,10 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         return 1;
     }
     // the build's addresses (game_build.h: this module's own copy of the tables)
+    if (!MML_HAS(H, ped_motion_provider) || !H->ped_motion_provider) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the pedestrian motion SDK");
+        return 1;
+    }
     if (!MML_HAS(H, frame_view_on) || !H->frame_parent || !H->frame_local_pose || !H->frame_local_write ||
         !H->frame_refresh || !H->frame_is_on || !H->frame_set_on) {
         H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the frame SDK");
