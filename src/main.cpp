@@ -125,6 +125,11 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         return 1;
     }
     // the build's addresses (game_build.h: this module's own copy of the tables)
+    if (!MML_HAS(H, frame_view_on) || !H->frame_parent || !H->frame_local_pose || !H->frame_local_write ||
+        !H->frame_refresh || !H->frame_is_on || !H->frame_set_on) {
+        H->log(M, MML_LOG_ERROR, "ragdoll requires a MafiaModLoader build with the frame SDK");
+        return 1;
+    }
     uintptr_t ls3d = H->module_base("LS3DF.dll");
     if (!ls3d || !game::Detect(ls3d)) {
         H->log(M, MML_LOG_ERROR, "not a Mafia build the ragdolls know (Game.exe %s, LS3DF.dll %s)", game::ExeName(), game::Ls3dName());

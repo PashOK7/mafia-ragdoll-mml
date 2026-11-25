@@ -220,8 +220,7 @@ bool save(const std::string &name, const hats::Bytes &bytes) {
     return false;
 }
 void show(void *frame, bool on) {
-    using SetOn = void (__stdcall *)(void *, bool);
-    reinterpret_cast<SetOn>((*reinterpret_cast<void ***>(frame))[0x24/4])(frame,on);
+    H->frame_set_on(M, frame, on);
 }
 
 bool IsMountJoint(void *frame) {
@@ -553,7 +552,7 @@ void FindMount(Ragdoll &body,V3 torso,float dt) {
     std::vector<void *> children;
     game::EnumFrames(neck,&children);
     for (void *frame:children) {
-        if (game::at<void *>(frame,game::kFrameParent)!=neck || fallen.contains(frame)) continue;
+        if (H->frame_parent(M, frame)!=neck || fallen.contains(frame)) continue;
         const char *full=game::at<const char *>(frame,game::kFrameName);
         if (!full) continue;
         const char *dot=strrchr(full,'.');
@@ -563,8 +562,8 @@ void FindMount(Ragdoll &body,V3 torso,float dt) {
         name.resize(name.size()-6);
         auto model=ready.find(name);
         if (model==ready.end()) continue;
-        for (void *f=frame; f; f=game::at<void *>(f,game::kFrameParent)) {
-            if (!(game::at<unsigned>(f,game::kFrameFlags)&1)) return;
+        for (void *f=frame; f; f=H->frame_parent(M, f)) {
+            if (H->frame_is_on(M, f) != 1) return;
             if (f==body.model) break;
         }
         if (const auto old=mounted.find(frame); old!=mounted.end()) {
@@ -572,9 +571,12 @@ void FindMount(Ragdoll &body,V3 torso,float dt) {
             mounted.erase(old);
         }
         float world[16];
-        if (!H->frame_world(M,frame,world) || !H->frame_watch(M,frame,gone,nullptr)) return;
+        MmlFrameLocalPose pose{};
+        pose.size = sizeof pose;
+        if (!H->frame_local_pose(M,frame,&pose) || !H->frame_world(M,frame,world) ||
+            !H->frame_watch(M,frame,gone,nullptr)) return;
         const V3 pos=Translation(world);
-        const V3 local=Translation(&game::at<float>(frame,game::kFrameLocal));
+        const V3 local{pose.pos.x, pose.pos.y, pose.pos.z};
         const float scale=Len(M3::Raw(world).r[0]);
         const auto orientation=JoltRotation(QuatOf(M3::FromWorld(world)));
         mounted.emplace(frame,MountedHat{body.serial,neck,&model->first,&model->second,local,pos,orientation,scale});

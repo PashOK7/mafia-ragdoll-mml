@@ -1200,3 +1200,8 @@ The mod uses shared native hit outcomes, AI filtering, collision handles, placem
 locomotion reset. Both labs passed the Motel Clark replay including nonlethal recovery,
 repeat projectile hits, car impact and restoration from the game's save. Mafia10Fixes
 has the verified pair, with backup `mml/backup-dog-sdk-34dc4851db4542fd86441b240dbd5fbd/`.
+
+## 2026-11-25 — Shared frame services (0.1.67)
+
+Railway passengers, dogs, headwear and physical body posing use the shared frame SDK.
+Both labs passed the railway recovery and per-view visibility tests.

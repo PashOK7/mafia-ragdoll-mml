@@ -765,9 +765,7 @@ void EnterTramUnder(void *h, const V3 &pelvis) {
             // The native track now moves with the carriage. The hidden visual blend still targets the old world pelvis.
             if (MML_HAS(H, human_get_up_cancel) && H->human_get_up_cancel) H->human_get_up_cancel(M, h);
             // Intern_UseRailway(false) shows this same player frame when he leaves.
-            void *model = game::at<void *>(h, game::kActorFrame);
-            using SetOn = void(__stdcall *)(void *, bool);
-            reinterpret_cast<SetOn>((*reinterpret_cast<void ***>(model))[0x24 / 4])(model, false);
+            if (void *model = H->actor_frame(M, h)) H->frame_set_on(M, model, 0);
         }
     }
     LOG("%p recovered in railway %p, carriage %d, native floor %.3f", h, v, car, deck);
@@ -1018,8 +1016,7 @@ struct Occupant {
     float drawnNeckError = -1;
     std::unique_ptr<void, RemoveOccupantProp> wreckModel;
     std::unique_ptr<Ragdoll> body;
-    struct LocalFrame { Q rotation; V3 position; };
-    std::array<LocalFrame,20> nativePose{};
+    std::array<MmlFrameLocalPose,20> nativePose{};
     bool posedForDraw{};
 };
 std::vector<Occupant> g_occupants;
@@ -1112,9 +1109,9 @@ void ApplyRailPose(Occupant &o) {
     if (o.posedForDraw) return;
     void *const *frames=o.body->Frames();
     for (int i=0;i<20;++i) {
-        const auto *local=&game::at<float>(frames[i],game::kFrameLocal);
-        game::WorldMatrix(frames[i]);
-        o.nativePose[i]={QuatOf(M3::FromWorld(local)),{local[12],local[13],local[14]}};
+        auto &pose = o.nativePose[i];
+        pose.size = sizeof pose;
+        if (!H->frame_local_pose(M, frames[i], &pose)) return;
     }
     o.posedForDraw=true;
     o.body->Apply();
@@ -1125,12 +1122,9 @@ void RestoreRailPose(Occupant &o) {
     o.posedForDraw=false;
     if (g_freed.count(o.model) || o.body->UsesAny(g_freed)) return;
     void *const *frames=o.body->Frames();
-    for (int i=0;i<20;++i) {
-        game::SetLocalRotation(frames[i],o.nativePose[i].rotation);
-        game::SetLocalPosition(frames[i],o.nativePose[i].position);
-    }
-    using Update=void (__stdcall *)(void *);
-    reinterpret_cast<Update>((*reinterpret_cast<void ***>(o.model))[0x18/4])(o.model);
+    for (int i=0;i<20;++i)
+        H->frame_local_write(M, frames[i], &o.nativePose[i].pos, o.nativePose[i].rotation);
+    H->frame_refresh(M, o.model, 0);
 }
 // Trailing carriages have separate model frames outside the railway actor. Keep
 // their visual triangles in node space and refit moved or hidden parts (doors).

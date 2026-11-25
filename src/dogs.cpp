@@ -198,7 +198,7 @@ bool Bind(Dog &d) {
         const int parent=bones[i].parent;
         void *root=parent<0 ? d.model : d.frames[parent];
         void *frame=game::FindChild(root,bones[i].name);
-        if (!frame || game::at<void *>(frame,game::kFrameParent)!=root ||
+        if (!frame || mod::H->frame_parent(mod::M, frame)!=root ||
             game::at<int>(frame,game::kFrameType)!=(parent<0 ? 1 : 10)) return false;
         d.frames[i]=frame;
     }
@@ -235,9 +235,12 @@ bool Bind(Dog &d) {
     return true;
 }
 Local LocalPose(void *frame) {
-    game::WorldMatrix(frame);
-    const float *m=&game::at<float>(frame,game::kFrameLocal);
-    return {Position(m),QuatOf(M3::FromWorld(m)),game::at<V3>(frame,game::kFrameScale)};
+    MmlFrameLocalPose pose{};
+    pose.size = sizeof pose;
+    if (!mod::H->frame_local_pose(mod::M, frame, &pose)) return {{}, {1,0,0,0}, {1,1,1}};
+    return {{pose.pos.x, pose.pos.y, pose.pos.z},
+            {pose.rotation[0], pose.rotation[1], pose.rotation[2], pose.rotation[3]},
+            {pose.scale.x, pose.scale.y, pose.scale.z}};
 }
 Transform WorldPose(void *frame) {
     const float *m=game::WorldMatrix(frame);
@@ -252,12 +255,12 @@ Pose Capture(const Dog &dog) {
     return out;
 }
 void Write(void *frame,const Local &local) {
-    game::SetLocalRotation(frame,local.rot);
-    game::SetLocalPosition(frame,local.pos);
+    const MmlVec3 pos = Api(local.pos);
+    const float rotation[] = {local.rot.w, local.rot.x, local.rot.y, local.rot.z};
+    mod::H->frame_local_write(mod::M, frame, &pos, rotation);
 }
 void Update(void *model) {
-    using UpdateFn=void (__stdcall *)(void *);
-    reinterpret_cast<UpdateFn>((*reinterpret_cast<void ***>(model))[0x18/4])(model);
+    mod::H->frame_refresh(mod::M, model, 0);
 }
 void Restore(Dog &d) {
     if (!d.renderPose) return;
