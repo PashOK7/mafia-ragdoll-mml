@@ -357,12 +357,14 @@ float SurfaceBelow(const std::vector<V3> &triangles, V3 point, float minY, float
 }
 
 int OpenSeat(void *car, const V3 &localPelvis, float *support) {
-    int n = 0, result = -1;
-    const auto *slots = game::CarSeats(car, &n);
+    int result = -1;
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int n = H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS);
     float closest = .30f * .30f;
     for (int i = 0; i < n; ++i) {
         if (!slots[i].usable || slots[i].owner) continue;
-        const V3 d = localPelvis - slots[i].origin;
+        const auto &origin = slots[i].origin;
+        const V3 d = localPelvis - V3{origin.x, origin.y, origin.z};
         const float distance = d.x * d.x + d.z * d.z;
         if (distance >= closest || d.y < .25f || d.y > 2.4f) continue;
         closest = distance;
@@ -371,7 +373,7 @@ int OpenSeat(void *car, const V3 &localPelvis, float *support) {
     if (result < 0) return -1;
     const std::vector<V3> *mesh;
     if (!ModelTriangles(car, &mesh)) return -1;
-    const V3 base = slots[result].origin;
+    const auto &base = slots[result].origin;
     const float floor = SurfaceBelow(*mesh, localPelvis, base.y + .25f, base.y + .97f);
     if (floor <= base.y + .25f ||
         SurfaceBelow(*mesh, localPelvis, floor + .62f, floor + 2.f) > floor + .62f) return -1;

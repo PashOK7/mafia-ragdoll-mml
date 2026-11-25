@@ -605,17 +605,7 @@ bool SafeSnapshot(void *key, Ragdoll::PoseSnap *snap) {
 
 // The car a person sits in: the vehicle he uses (C_human +0x98, a car) when his model hangs under its model.
 void *SeatCarOf(void *actor) {
-    void *car = nullptr;
-    auto f = [&] {
-        void *c = game::at<void *>(actor, game::kHumanVehicle);
-        if (!c || game::at<uint32_t>(c, game::kActorType) != 4) return;
-        void *carFrame = game::at<void *>(c, game::kActorFrame);
-        void *fr = game::at<void *>(actor, game::kActorFrame);
-        for (int i = 0; fr && i < 24; i++, fr = game::at<void *>(fr, game::kFrameParent))
-            if (fr == carFrame) { car = c; return; }
-    };
-    Guarded(f);
-    return car;
+    return H->road_seat_of(M, actor, nullptr);
 }
 
 HumanTrack ReadHumanTrack(void *human) {
@@ -1023,7 +1013,6 @@ std::vector<Occupant> g_occupants;
 
 // NewExplosion runs inside CarExplosion before it registers the replacement.
 // Both builds set the replacement's C_car wreck flag at +0x65.
-constexpr unsigned kCarIsWreck = 0x65;
 constexpr float kWreckSearchRadius = 4.f;
 struct WreckSearch {
     V3 origin;
@@ -1037,7 +1026,7 @@ std::vector<void *> WrecksNear(V3 at) {
     std::vector<void *> candidates(count);
     const int found = H->world_near(M, &at.x, kWreckSearchRadius, MML_ACTOR_CAR, candidates.data(), count);
     candidates.resize(std::clamp(found, 0, count));
-    std::erase_if(candidates, [](void *car) { return !game::at<uint8_t>(car, kCarIsWreck); });
+    std::erase_if(candidates, [](void *car) { return !(H->road_car_flags(M, car) & MML_ROAD_WRECK); });
     return candidates;
 }
 
@@ -1144,11 +1133,6 @@ struct RailMesh {
     ULONGLONG refresh = 0;
 };
 std::unordered_map<void *, RailMesh> g_carriageMeshes;
-
-template<class Visit> bool RosterContains(uintptr_t vector, Visit visit) {
-    auto first = *reinterpret_cast<void ***>(vector), last = *reinterpret_cast<void ***>(vector + 4);
-    return first && last >= first && last - first <= 1024 && std::any_of(first, last, visit);
-}
 
 void PruneOccupants() {
     std::erase_if(g_occupants, [](const Occupant &o) {
@@ -1701,12 +1685,6 @@ struct SeatCandidate {
     int index = -1;
 };
 
-bool IsTrafficCar(void *car) {
-    return RosterContains(game::Exe().trafficElements, [&](void *record) {
-        return record && game::at<uint8_t>(record, 0) && game::at<void *>(record, 12) == car;
-    });
-}
-
 SeatCandidate FindOpenSeat(const Ragdoll &body, const std::vector<smoke::Mover> &movers, bool settled) {
     SeatCandidate result;
     const V3 pelvis = body.BodyPos(Ragdoll::B_PELVIS);
@@ -1714,7 +1692,7 @@ SeatCandidate FindOpenSeat(const Ragdoll &body, const std::vector<smoke::Mover> 
     for (const auto &m : movers) {
         if (m.mass <= 0 || m.ax[1].y < .6f || Len(pelvis - m.c) > 4.f) continue;
         void *car = const_cast<void *>(m.key);
-        if (game::at<uint8_t>(car, kCarIsWreck)) continue;
+        if (H->road_car_flags(M, car) != MML_ROAD_CAR) continue;
         const V3 delta = pelvis - m.c;
         const V3 local{Dot(delta, m.ax[0]), Dot(delta, m.ax[1]), Dot(delta, m.ax[2])};
         const V3 speed = CarVelocity(car);
@@ -1723,14 +1701,14 @@ SeatCandidate FindOpenSeat(const Ragdoll &body, const std::vector<smoke::Mover> 
         if (!settled && Dot(relative, m.ax[1]) > .25f) continue;
         float support;
         const int seat = vehicles::OpenSeat(car, local, &support);
-        if (seat < 0 || IsTrafficCar(car)) continue;
+        if (seat < 0) continue;
         const float height = local.y - support;
         if (height < -.08f || height > (settled ? .30f : 1.65f)) continue;
         if (settled && !jolt_ragdoll::CabinBlocksShot(car, pelvis, pelvis - m.ax[1] * (height + .08f), false))
             continue;
-        int count;
-        const auto *slots = game::CarSeats(car, &count);
-        const V3 offset = local - slots[seat].origin;
+        MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+        if (seat >= H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS)) continue;
+        const V3 offset = local - FromApi(slots[seat].origin);
         const float d = offset.x * offset.x + offset.z * offset.z;
         if (d < best) { result = {car, seat}; best = d; }
     }
@@ -1749,39 +1727,27 @@ bool CanAcquireNativeSeat(const Ragdoll &body) {
 }
 
 bool VacateNativeSeat(Ragdoll &body) {
-    game::ForceExitCar(body.actor);
-    if (game::at<void *>(body.actor, game::kHumanVehicle)) return false;
+    void *car = SeatCarOf(body.actor);
+    if (!car || !H->road_seat_detach(M, body.actor, car)) return false;
     jolt_ragdoll::TransferSeat(&body, nullptr);
     body.Apply();
-    game::at<V3>(body.actor, game::kActorPos) = game::ToParentPoint(body.Model(), body.rootPos);
+    const MmlVec3 world{body.rootPos.x, body.rootPos.y, body.rootPos.z};
+    H->actor_sync_frame_position(M, body.actor, &world);
     return true;
 }
 
 bool AttachToNativeSeat(Ragdoll &body, const SeatCandidate &seat) {
-    // Keep the dead actor's existing pose. Intern_UseCar would play a living
-    // driving animation, start the engine, and change the drivetrain limits.
-    void *parent = H->actor_frame(M, seat.car);
-    if (!parent || !game::SetCarSeatOwner(seat.car, body.actor, seat.index,
-                                         game::at<float>(body.actor, game::kHumanWeight))) return false;
-    using LinkFn = int(__stdcall *)(void *, void *, uint32_t);
-    auto *frame = body.Model();
-    auto *oldParent = game::at<void *>(frame, game::kFrameParent);
-    const auto *vt = *static_cast<void ***>(frame);
-    const auto link = reinterpret_cast<LinkFn>(vt[0x2C / 4]);
-    link(frame, parent, 1);
-    if (game::at<void *>(frame, game::kFrameParent) != parent || !jolt_ragdoll::OccupyLooseSeat(&body, seat.car)) {
-        link(frame, oldParent, 1);
-        game::SetCarSeatOwner(seat.car, nullptr, seat.index, 0.f);
+    if (!jolt_ragdoll::OccupyLooseSeat(&body, seat.car)) return false;
+    if (!H->road_seat_attach(M, body.actor, seat.car, seat.index)) {
+        jolt_ragdoll::TransferSeat(&body, nullptr);
         return false;
     }
-    game::at<void *>(body.actor, game::kHumanVehicle) = seat.car;
-    game::at<void *>(body.actor, game::kHumanLastVehicle) = seat.car;
-    game::at<int>(body.actor, game::kHumanSeat) = seat.index;
     body.landingCar = nullptr;
     body.landingSeat = -1;
     body.landingTime = 0.f;
     body.Apply();
-    game::at<V3>(body.actor, game::kActorPos) = game::ToParentPoint(frame, body.rootPos);
+    const MmlVec3 world{body.rootPos.x, body.rootPos.y, body.rootPos.z};
+    H->actor_sync_frame_position(M, body.actor, &world);
     return true;
 }
 
@@ -1822,25 +1788,18 @@ bool SegmentInBox(const V3 &a, const V3 &b, const V3 &lo, const V3 &hi) {
 }
 
 int OwnedSeat(const Ragdoll &body, void *car) {
-    if (jolt_ragdoll::SeatedCar(&body) != car || SeatCarOf(body.actor) != car) return -1;
-    int count;
-    const auto *slots = game::CarSeats(car, &count);
-    const int seat = game::at<int>(body.actor, game::kHumanSeat);
+    int seat = -1;
+    if (jolt_ragdoll::SeatedCar(&body) != car || H->road_seat_of(M, body.actor, &seat) != car) return -1;
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int count = H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS);
     return seat >= 0 && seat < count && slots[seat].owner == body.actor ? seat : -1;
 }
 
 bool MoveSeatForPull(Ragdoll &body, void *car, int from, int to) {
-    const float weight = game::at<float>(body.actor, game::kHumanWeight);
-    if (!game::SetCarSeatOwner(car, nullptr, from, 0.f)) return false;
-    if (!game::SetCarSeatOwner(car, body.actor, to, weight)) {
-        game::SetCarSeatOwner(car, body.actor, from, weight);
-        return false;
-    }
-    game::at<int>(body.actor, game::kHumanSeat) = to;
-    return true;
+    return H->road_seat_move(M, body.actor, car, from, to) != 0;
 }
 
-Ragdoll *BodyInEntry(void *car, const game::CarSeatSlot &seat, bool acrossCabin = false) {
+Ragdoll *BodyInEntry(void *car, const MmlRoadSeat &seat, bool acrossCabin = false) {
     V3 origin, axes[3];
     if (!vehicles::Pose(car, &origin, axes)) return nullptr;
     const float side = seat.origin.x < 0 ? -1.f : 1.f;
@@ -1911,16 +1870,17 @@ void EnterCar(const CarEntry &entry) {
 }
 
 bool ClearCarEntry(void *player, void *car, int seat, int alternate) {
-    if (!g_cfg.enabled || player != game::Player() || !car || game::at<int>(car, game::kActorType) != 4 ||
-        game::at<void *>(player, game::kHumanVehicle) || game::at<uint8_t>(car, kCarIsWreck)) return false;
-    int count;
-    const auto *slots = game::CarSeats(car, &count);
+    if (!g_cfg.enabled || player != game::Player() || game::at<void *>(player, game::kHumanVehicle)) return false;
+    const uint32_t flags = H->road_car_flags(M, car);
+    if (!(flags & MML_ROAD_CAR) || (flags & MML_ROAD_WRECK)) return false;
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int count = H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS);
     if (seat < 0 || seat >= count || !slots[seat].usable) return false;
     const auto &slot = slots[seat];
     Ragdoll *body = slot.owner ? Find(slot.owner) : BodyInEntry(car, slot);
     if (slot.owner && (!body || !IsDead(body->actor))) return false;
     if (!body) return false;
-    if (IsTrafficCar(car)) {
+    if (flags & MML_ROAD_TRAFFIC) {
         LOG("ragdoll %u blocks seat %d of unresolved traffic car %p", body->serial, seat, car);
         return true;
     }
@@ -1960,8 +1920,8 @@ bool InterruptObstructedEntry(void *human) {
     void *car = entry.car;
     const int seat = entry.seat;
     if (!H->car_entry_reserved(M, human, car, seat)) return false;
-    int count;
-    const auto *slots = game::CarSeats(car, &count);
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int count = H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS);
     if (seat < 0 || seat >= count) return false;
     const Ragdoll *blocker = BodyInEntry(car, slots[seat]);
     if (!blocker) return false;
@@ -2002,8 +1962,8 @@ int CarInteraction(const MmlCarInteraction *event, void *) {
         return 0;
     }
     if (event->phase != MML_CAR_DRIVE_FROM_PASSENGER && event->phase != MML_CAR_SEAT_CHANGE) return 0;
-    int count;
-    const auto *slots = game::CarSeats(car, &count);
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int count = H->road_seats(M, car, slots, MML_ROAD_MAX_SEATS);
     if (seat < 0 || seat >= count) return 0;
     if (event->phase == MML_CAR_DRIVE_FROM_PASSENGER && slots[seat].owner && IsDead(slots[seat].owner)) return 1;
     const Ragdoll *body = BodyInEntry(car, slots[seat], true);
@@ -2044,9 +2004,9 @@ void ContinueCarEntry(float dt) {
         pending = {};
         return;
     }
-    int count;
-    const auto *slots = game::CarSeats(pending.car, &count);
-    if (pending.seat >= count || !slots[pending.seat].usable || slots[pending.seat].owner) {
+    MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+    const int count = H->road_seats(M, pending.car, slots, MML_ROAD_MAX_SEATS);
+    if (pending.seat < 0 || pending.seat >= count || !slots[pending.seat].usable || slots[pending.seat].owner) {
         pending = {};
         return;
     }
@@ -2411,8 +2371,8 @@ void TickBody(float dt) {
                 if (FinitePoint(hands) && FinitePoint(pose[Ragdoll::PELVIS])) {
                     bool blocked = false;
                     if (g_doorPull.serial == rd->serial && g_doorPull.player == player) {
-                        int count;
-                        const auto *slots = game::CarSeats(g_doorPull.car, &count);
+                        MmlRoadSeat slots[MML_ROAD_MAX_SEATS];
+                        const int count = H->road_seats(M, g_doorPull.car, slots, MML_ROAD_MAX_SEATS);
                         blocked = g_doorPull.seat >= 0 && g_doorPull.seat < count &&
                                   BodyInEntry(g_doorPull.car, slots[g_doorPull.seat]) == rd;
                     }

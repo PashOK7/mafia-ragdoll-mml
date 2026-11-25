@@ -1213,3 +1213,9 @@ impact observations. The mod still chooses which pedestrians to correct and capt
 their physical handover. The railway shot path also checks the native carriage floor
 when the visual shell leaves a seam. Both labs passed the dodge, pose handover and
 transport shot replays. The installed pair and prior files were verified in Mafia10Fixes.
+
+## 2026-11-25 — Road seat SDK (0.1.69)
+
+The mod reads the host's native seat snapshot and delegates dead-occupant attachment,
+relocation and exit. The live driver extraction and passenger menu checks passed on
+both builds. The verified pair is installed in Mafia10Fixes.
