@@ -25,7 +25,6 @@ struct LooseItem {
     bool held = false;
     uint32_t releaseSequence = 0;
     unsigned ragdollContacts = 0;
-    float lastHeight = 0;
 };
 std::vector<LooseItem> g_bodies;
 std::vector<MmlDroppedItem> g_drops;
@@ -116,7 +115,6 @@ void Prepare(const V3 &player, float dt) {
             if (item.phase == MML_DROP_FLYING) return false;
             if (loose.body.IsInvalid()) {
                 loose.body = CreateBody(item, loose);
-                loose.lastHeight = Vec(item.position).y;
                 loose.wasActive = true;
             }
             if (!loose.body.IsInvalid()) {
@@ -152,16 +150,12 @@ void Sync() {
         if (item.body.IsInvalid() || item.held) return false;
         const bool active = bodies.IsActive(item.body);
         if (!active && !item.wasActive) return false;
-        const auto unsolved = bodies.GetPosition(item.body);
-        const float height = jolt_world::ToWorld({unsolved.GetX(),unsolved.GetY(),unsolved.GetZ()}).y;
-        const float probe = std::clamp(.05f + item.lastHeight - height, .05f, .18f);
-        model_physics::SupportOnNativeFloor(item.body, probe);
+        if (!active) model_physics::AlignSleepingBodyToNativeFloor(item.body, .10f);
         item.wasActive = active;
         JPH::RVec3 point;
         JPH::Quat rotation;
         bodies.GetPositionAndRotation(item.body, point, rotation);
         const V3 pos = jolt_world::ToWorld({point.GetX(), point.GetY(), point.GetZ()});
-        item.lastHeight = pos.y;
         const MmlVec3 position{pos.x, pos.y, pos.z};
         const float q[] = {rotation.GetW(), -rotation.GetX(), -rotation.GetY(), -rotation.GetZ()};
         if (mod::H->dropped_item_pose(mod::M, item.id, &position, q)) return false;
@@ -189,9 +183,11 @@ void Contact(uint32_t body) {
 std::string State() {
     std::string out = "[";
     for (const LooseItem &item : g_bodies) {
-        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u}",
+        const bool valid = !item.body.IsInvalid();
+        const bool sleeping = valid && !jolt_world::Bodies().IsActive(item.body);
+        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"sleeping\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u}",
                    out.size() == 1 ? "" : ",", item.id, item.held ? "true" : "false",
-                   item.body.IsInvalid() ? "false" : "true", item.ragdollContacts,
+                   valid ? "true" : "false", sleeping ? "true" : "false", item.ragdollContacts,
                    item.model->faces, model_physics::Shots(item.body));
     }
     return out + "]";

@@ -30,8 +30,8 @@ ModelPtr CookRigidSoup(std::span<const V3> triangles, float thickness);
 JPH::RefConst<JPH::Shape> CookTwoSidedMesh(std::span<const V3> triangles);
 JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float radius, float padding = 0.f);
 ModelPtr Scale(ModelPtr model, float scale);
-float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth, V3 *normal = nullptr);
-bool SupportOnNativeFloor(JPH::BodyID body, float maxDepth);
+float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth);
+void AlignSleepingBodyToNativeFloor(JPH::BodyID body, float maxDepth);
 ModelPtr RigidFrame(void *frame);
 // Mark separately simulated attachments so neither solver nor ray sees a
 // second copy of their surface in the parent articulation.

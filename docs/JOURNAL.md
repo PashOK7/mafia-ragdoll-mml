@@ -1322,3 +1322,14 @@ mod (`9656A58B…`) was installed in Mafia10Fixes alongside the compatible SDK h
 
 Both labs also corrected a 28 cm native translation applied to the sleeping officer and
 restored the original moving proxy on mod unload.
+
+## 2026-12-06 — Dropped weapon settling
+
+The continuous native floor correction was moving active drops between solver steps and
+keeping them in motion. Let Jolt solve active contacts. Check the native model footprint
+once on entry to sleep, and correct shallow penetration without waking the body. The
+published model and projectile surface use the same corrected pose.
+
+Both labs passed the 41-check fixture, including stable poses before and after a shot.
+The offline Jolt fixture passed. The checked DLL (`9D7A1D6B…`) hot-reloaded in
+Mafia10Fixes, where three drops kept identical poses for 90 samples each.
