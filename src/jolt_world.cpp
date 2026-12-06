@@ -170,6 +170,12 @@ public:
         if (b.IsDynamic() && !b.GetUserData())
             headwear::FlightContact(b.GetID().GetIndexAndSequenceNumber(),a.GetID(),a.GetObjectLayer(),
                                     F(p)+OriginNow(),nv,approach);
+        if (!s.mIsSensor && approach > 0) {
+            if (a.GetObjectLayer() == kLooseItem)
+                model_physics::PropImpact(a.GetID(), approach, F(m.GetWorldSpaceContactPointOn2(0)) + OriginNow(), -nv);
+            if (b.GetObjectLayer() == kLooseItem)
+                model_physics::PropImpact(b.GetID(), approach, F(p) + OriginNow(), nv);
+        }
         if (!g_impact || approach <= 0) return;
         V3 wp = V3{p.GetX(), p.GetY(), p.GetZ()} + OriginNow();
         if (a.IsDynamic()) g_impact(a.GetID(), approach, wp, -nv);

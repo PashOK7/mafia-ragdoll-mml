@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -50,9 +51,12 @@ struct Prop {
     bool active = false;
     void *nativeActor = nullptr;
     V3 spin{};
+    uint32_t flags = 0;
 };
 std::unordered_map<void *, Prop> g_props;
 std::unordered_set<void *> g_propVisuals;
+struct PropContact { void *frame; V3 point{}, normal{}; float speed = 0.f; };
+std::unordered_map<uint32_t, PropContact> g_propContacts;
 struct RaySample { unsigned count; V3 start, direction; float limit; bool found; };
 RaySample g_lastRay{};
 
@@ -639,6 +643,7 @@ unsigned Blast(V3 centre, float reach, float speed, float lift) {
 
 namespace {
 void RemoveProp(Prop &prop) {
+    g_propContacts.erase(prop.body.GetIndexAndSequenceNumber());
     DestroyRigid(prop.body);
     for (void *visual : prop.visuals) g_propVisuals.erase(visual);
 }
@@ -648,10 +653,11 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
     const auto &r = *request;
     auto it = g_props.find(r.frame);
     if (r.op == MML_PROP_PHYSICS_CREATE) {
-        const bool extended = r.size >= sizeof(MmlPropPhysicsRequest);
+        const bool extended = r.size >= offsetof(MmlPropPhysicsRequest, flags);
         void *native = extended ? r.native_actor : nullptr;
         const V3 spin = extended ? FromApi(r.angular_velocity) : V3{};
-        if (native) {
+        const uint32_t flags = r.size >= sizeof(MmlPropPhysicsRequest) ? r.flags : 0u;
+        if (native || (flags & MML_PROP_PHYSICS_DEBRIS)) {
             const auto pose = mod::WorldFrame(r.frame);
             if (!pose || !jolt_world::Running()) return 0;
             const V3 position{pose[12],pose[13],pose[14]};
@@ -664,7 +670,7 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
         visual.push_back(r.frame);
         if (it != g_props.end()) RemoveProp(it->second);
         g_propVisuals.insert(visual.begin(), visual.end());
-        g_props.insert_or_assign(r.frame, Prop{std::move(model),r.initial,{}, {},std::move(visual),false,native,spin});
+        g_props.insert_or_assign(r.frame, Prop{std::move(model),r.initial,{}, {},std::move(visual),false,native,spin,flags});
         return 1;
     }
     if (it == g_props.end()) return 0;
@@ -686,6 +692,10 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
 }
 
 bool InstallProps() {
+    if (MML_HAS(mod::H, prop_physics_contact) &&
+        MML_HAS(mod::H, prop_physics_provider_ex) &&
+        mod::H->prop_physics_provider_ex(mod::M, PropRequest, nullptr,
+            MML_PROP_PHYSICS_NATIVE | MML_PROP_PHYSICS_DEBRIS)) return true;
     if (MML_HAS(mod::H, prop_physics_provider_ex) &&
         mod::H->prop_physics_provider_ex(mod::M, PropRequest, nullptr, MML_PROP_PHYSICS_NATIVE)) return true;
     return MML_HAS(mod::H, prop_physics_pose) && mod::H->prop_physics_provider(mod::M, PropRequest, nullptr);
@@ -695,6 +705,7 @@ void ResetProps(bool reinstall) {
     for (auto &[_, prop] : g_props) RemoveProp(prop);
     g_props.clear();
     g_propVisuals.clear();
+    g_propContacts.clear();
     if (reinstall) InstallProps();
 }
 bool OwnsPropVisual(void *visual) { return g_propVisuals.contains(visual); }
@@ -708,15 +719,26 @@ void PrepareProps() {
         if (!jolt_world::StaticReady(pos - V3{2, 2, 2}, pos + V3{2, 2, 2})) continue;
         const Q q = QuatOf(M3::FromWorld(matrix.data()));
         const auto *v = prop.initial.velocity;
+        const float mass = std::max(prop.initial.mass, (prop.flags & MML_PROP_PHYSICS_DEBRIS) ? .001f : 1.f);
         prop.body = CreateRigid(prop.model, {.position=pos, .rotation=JPH::Quat(-q.x,-q.y,-q.z,q.w),
             .velocity={v[0],v[1],v[2]}, .spin=prop.spin,
-            .mass=std::max(prop.initial.mass,1.f), .layer=jolt_world::kLooseItem});
+            .mass=mass, .layer=jolt_world::kLooseItem});
         if (prop.body.IsInvalid()) continue;
+        if (prop.flags & MML_PROP_PHYSICS_CONTACTS)
+            g_propContacts.emplace(prop.body.GetIndexAndSequenceNumber(), PropContact{frame});
         auto &b = jolt_world::Bodies();
         for (const Push &push : prop.pushes)
             b.AddImpulse(prop.body, J(push.impulse), J(jolt_world::ToJolt(push.point)));
         prop.pushes.clear();
     }
+}
+
+void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal) {
+    auto it = g_propContacts.find(body.GetIndexAndSequenceNumber());
+    if (it == g_propContacts.end() || speed < .25f || speed <= it->second.speed) return;
+    it->second.point = point;
+    it->second.normal = normal;
+    it->second.speed = speed;
 }
 
 void SyncProps() {
@@ -738,15 +760,24 @@ void SyncProps() {
             mod::H->prop_physics_motion(mod::M, frame, &linear, &angular);
         }
     }
+    if (MML_HAS(mod::H, prop_physics_contact)) {
+        for (auto &[_, contact] : g_propContacts) {
+            if (contact.speed <= 0.f) continue;
+            const auto point = mod::ToApi(contact.point), normal = mod::ToApi(contact.normal);
+            contact.speed = 0.f;
+            mod::H->prop_physics_contact(mod::M, contact.frame, &point, &normal);
+        }
+    }
 }
 std::string State() {
     std::string props;
     for (const auto &[frame, prop] : g_props) {
         const auto speed = prop.body.IsInvalid() ? 0.f : jolt_world::Bodies().GetLinearVelocity(prop.body).Length();
-        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f}",
+        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f,\"debris\":%s}",
             props.empty() ? "" : ",", static_cast<unsigned>(reinterpret_cast<uintptr_t>(frame)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(prop.nativeActor)),
-            prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed);
+            prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed,
+            prop.flags & MML_PROP_PHYSICS_DEBRIS ? "true" : "false");
     }
     const auto &ray = g_lastRay;
     return Fmt("{\"props\":[%s],\"rays\":%u,\"found\":%s,\"from\":[%.4f,%.4f,%.4f],"

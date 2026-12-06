@@ -84,6 +84,7 @@ LivingContact ContactWithLiving(JPH::BodyID body);
 bool InstallProps();
 void ResetProps(bool reinstall);
 void PrepareProps();
+void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal);
 void SyncProps();
 bool OwnsPropVisual(void *visual);
 std::string State();

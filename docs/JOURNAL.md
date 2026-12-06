@@ -1408,3 +1408,15 @@ before and 5.6–5.8 ms after. Peak game-thread CPU time per frame changed from
 The final DLL (`EB2EF936…`) passed all 42 item and prop checks per build and
 the headwear truck and shotgun carry checks on both warmed roads. The verified
 DLL hot-reloaded in Mafia10Fixes, where the story mission remained paused.
+
+## 2026-12-06 — Native magazines and casing contacts
+
+The provider opts in to native reload and ejection debris through MML.
+The Colt and Thompson magazine actors and both casing models go through
+the common rigid model cooker. Tagged debris can retain a mass below
+1 kg. Solid casing contacts are reported after the Jolt step, so the
+host can play the original material-specific landing sound.
+
+The clean host and provider passed nine live checks per build, including
+the magazine geometry, both casing sounds, road support and impulse wakeup.
+Mafia10Fixes loaded provider `C22342D5…` with its paired host.
