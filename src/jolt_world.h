@@ -27,7 +27,9 @@ using LogFn = void (*)(const char *fmt, ...);
 // it, for the people in it to slump against (seats, doors, the dashboard, the wheel).
 // kCarBody: a car the game drives, as a body of its real mass that meets dynamic bodies and living-body sensors.
 // kLiving is separate from other kinematics, so car/car and car/tram collisions remain native, without doubling.
-enum Layer : unsigned short { kStatic = 0, kKinematic = 1, kDynamic = 2, kOccupant = 3, kCabin = 4, kCarBody = 5, kLiving = 6, kLayerCount = 7 };
+enum Layer : unsigned short {
+    kStatic, kKinematic, kDynamic, kOccupant, kCabin, kCarBody, kLiving, kLooseItem, kLayerCount
+};
 
 bool Start(LogFn log, const V3 &near, std::string *err);   // idempotent
 void Stop();               // every body gone; before the core unloads

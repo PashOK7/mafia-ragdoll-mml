@@ -1249,3 +1249,15 @@ Both eye textures were received during physics motion. Client reload and intenti
 returned the body to physics and a fresh client could acquire it again.
 Native Direct3D 8 in 1.0 passed another 17 checks including renderer selection. The verified
 loader and ragdoll binaries are installed in Mafia10Fixes. Its bridge launch requires elevation.
+
+## 2026-12-06 — Native dropped weapons in Jolt
+
+The mod uses MafiaModLoader's dropped-item service. It inherits the native throw and creates a
+rounded box from the model's bounds in the same Jolt world as the ragdolls. The native model,
+pickup registration and ammunition are carried through the physics handoff. Held items follow
+the SDK controller kinematically and resume dynamic physics on release.
+
+The isolated runtime passed 17 checks per build with dxwrapper and 17 more in 1.0 with native
+Direct3D 8. The fixture recorded a contact with a simulated ragdoll, verified ordinary Action
+pickup and checked grab, release, client reload, save restoration and exact ammunition through
+the SDK client. The mod retains its previous behavior on a loader without the dropped-item service.

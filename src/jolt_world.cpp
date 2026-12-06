@@ -2,6 +2,8 @@
 #include "fmt.h"
 #include "jolt_world.h"
 #include "headwear.h"
+#include "dropped_items.h"
+#include "jolt_ragdoll.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
@@ -69,6 +71,9 @@ public:
 // Dynamic bodies meet everything; static and kinematic ones only meet dynamic ones (the game moves them).
 bool Meets(JPH::ObjectLayer a, JPH::ObjectLayer b) {
     auto either = [&](JPH::ObjectLayer x) { return a == x || b == x; };
+    // Small dropped items meet scenery, ragdolls, and vehicles. The native throw can start inside
+    // the animated thrower's hand or torso, so exclude the living locomotion proxies.
+    if (either(kLooseItem)) return !either(kLiving);
     if (either(kCarBody)) return a == kDynamic || b == kDynamic || a == kLiving || b == kLiving;
     if (either(kOccupant)) {
         const auto other = a == kOccupant ? b : a;
@@ -87,7 +92,7 @@ public:
 class LayerVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::BroadPhaseLayer b) const override {
-        return a == kDynamic || a == kOccupant || b == BP::kMoving;
+        return a == kDynamic || a == kOccupant || a == kLooseItem || b == BP::kMoving;
     }
 };
 
@@ -139,6 +144,12 @@ void NoteCarReaction(const void *car);
 class Contacts final : public JPH::ContactListener {
 public:
     void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m, JPH::ContactSettings &s) override {
+        if (a.GetObjectLayer() == kLooseItem && b.GetUserData() &&
+            jolt_ragdoll::OwnsBody(b.GetID().GetIndexAndSequenceNumber()))
+            dropped_items::Contact(a.GetID().GetIndexAndSequenceNumber());
+        if (b.GetObjectLayer() == kLooseItem && a.GetUserData() &&
+            jolt_ragdoll::OwnsBody(a.GetID().GetIndexAndSequenceNumber()))
+            dropped_items::Contact(b.GetID().GetIndexAndSequenceNumber());
         if (a.IsDynamic() && b.IsDynamic() && bool(a.GetUserData())!=bool(b.GetUserData())) {
             const auto &loose=a.GetUserData() ? b : a;
             headwear::BodyContact(loose.GetID().GetIndexAndSequenceNumber());

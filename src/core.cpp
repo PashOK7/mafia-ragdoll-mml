@@ -19,6 +19,7 @@
 #include "fmt.h"
 #include "core.h"
 #include "headwear.h"
+#include "dropped_items.h"
 #include "dogs.h"
 #include <windows.h>
 #include <intrin.h>
@@ -2050,6 +2051,7 @@ void JoltStep(const std::vector<Ragdoll *> &jolt, float dt) {
         if (seat.car) jolt_ragdoll::ApproachCabin(body.get(), seat.car);
     }
     headwear::ApplyAirDrag(dt);
+    if (pl) dropped_items::Prepare(pp, dt);
     jolt_ragdoll::Step(jolt, dt, movers, pl ? &pp : nullptr);
     for (const auto &body : g_ragdolls) ReconcileNativeSeat(*body, movers, dt);
     SampleRailway(dt);
@@ -2331,6 +2333,7 @@ void TickBody(float dt) {
     PruneOccupants();
     ListPeople();
     headwear::Tick(g_pedList);
+    dropped_items::Read();
     TracePedestrians(TrajectoryStage::TickBegin);
     static std::vector<void *> railwayCabins;
     railwayCabins.clear();
@@ -2401,6 +2404,7 @@ void TickBody(float dt) {
     if (!joltOk) {
         g_occupants.clear();
         headwear::Reset();
+        dropped_items::Reset();
         dogs::Clear();
         LOG("jolt world faulted: its ragdolls dropped, the world made anew on the next tick");
         jolt_ragdoll::Clear();
@@ -2412,6 +2416,7 @@ void TickBody(float dt) {
     }
     if (joltOk) {
         headwear::Sync();
+        dropped_items::Sync();
         SamplePull(dt);
         auto entry = [&] { ContinueCarEntry(dt); };
         if (!Guarded(entry)) g_doorPull = {};
@@ -3213,6 +3218,7 @@ void OnWorldReset(const char *reason) {
     g_carEntry = {};
     g_interruptedEntry = {};
     headwear::Reset();
+    dropped_items::Reset();
     dogs::Clear();
     g_lastAttached = {};
     g_pullArms = {};
@@ -3335,6 +3341,7 @@ bool Start() {
 
 void Stop() {
     headwear::Reset();
+    dropped_items::Reset();
     dogs::Clear();
     auto restore = [] { RestorePullArms(); };
     Guarded(restore);
