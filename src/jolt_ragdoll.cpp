@@ -140,6 +140,7 @@ struct HandConstraint {
 
 struct Entry {
     unsigned serial = 0;
+    bool hasModelSurface = false;
     JPH::Ref<JPH::RagdollSettings> settings;
     JPH::Ref<JPH::Ragdoll> ragdoll;
     bool hinge[BODIES] = {};
@@ -446,7 +447,8 @@ void OnCabinGone(const void *car) {
 
 // The car jumped (a teleport): the bodies seated in it go with it, each part where it was in the car, at rest (left
 // behind, the seat's spring dragged the body after its car through the street and the floor).
-void OnCabinJump(const void *car, const JPH::Vec3 &fromPos, const JPH::Quat &fromRot, const JPH::Vec3 &toPos, const JPH::Quat &toRot) {
+void OnCabinJump(const void *car, const JPH::Vec3 &fromPos, const JPH::Quat &fromRot, const JPH::Vec3 &toPos,
+                 const JPH::Quat &toRot, bool keepMotion) {
     JPH::BodyInterface &bi = jolt_world::Bodies();
     JPH::Quat turn = (toRot * fromRot.Conjugated()).Normalized();
     for (auto &kv : g_entries) {
@@ -457,10 +459,12 @@ void OnCabinJump(const void *car, const JPH::Vec3 &fromPos, const JPH::Quat &fro
             JPH::RVec3 p;
             JPH::Quat q;
             bi.GetPositionAndRotation(id, p, q);
+            const auto v = keepMotion ? turn * bi.GetLinearVelocity(id) : JPH::Vec3::sZero();
+            const auto w = keepMotion ? turn * bi.GetAngularVelocity(id) : JPH::Vec3::sZero();
             bi.SetPositionAndRotation(id, toPos + turn * (p - fromPos), (turn * q).Normalized(), JPH::EActivation::Activate);
-            bi.SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            bi.SetLinearAndAngularVelocity(id, v, w);
         }
-        RLOG("ragdoll %p carried with its car %p's jump", kv.first, car);
+        if (!keepMotion) RLOG("ragdoll %p carried with its car %p's jump", kv.first, car);
     }
 }
 
@@ -1148,11 +1152,7 @@ int ShotPart(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point) {
 }
 bool HasModelSurface(const Ragdoll *r) {
     const auto it = g_entries.find(r);
-    if (it == g_entries.end()) return false;
-    const auto &rag = *it->second.ragdoll;
-    for (int i = 0; i < static_cast<int>(rag.GetBodyCount()); ++i)
-        if (model_physics::HasSurface(rag.GetBodyID(i))) return true;
-    return false;
+    return it != g_entries.end() && it->second.hasModelSurface;
 }
 
 namespace {
@@ -1477,8 +1477,11 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     JPH::Ragdoll *rag = rs->CreateRagdoll(g_nextGroup++, (JPH::uint64)(uintptr_t)r, jolt_world::System());
     if (!rag) { *err = "Jolt could not make the ragdoll (body or constraint limit)"; return false; }
     rag->AddToPhysicsSystem(JPH::EActivation::Activate, false);
-    for (int b = 0; b < static_cast<int>(models.size()); ++b)
-        if (models[b]) model_physics::Register(rag->GetBodyID(b), models[b]);
+    for (int b = 0; b < static_cast<int>(models.size()); ++b) {
+        if (!models[b]) continue;
+        model_physics::Register(rag->GetBodyID(b), models[b]);
+        e.hasModelSurface = true;
+    }
     for (int b = 0; b < BODIES; b++)
         jolt_world::SetFloat(rag->GetBodyID(b), kFloat[b] * T(kBuoyancy), T(kWaterDrag), T(kWaterDrag) * 0.12f);
     e.settings = rs;

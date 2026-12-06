@@ -5,7 +5,12 @@
 #include "model_physics.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/PhysicsSystem.h>
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -17,8 +22,7 @@ constexpr size_t kMaxBodies = 96;
 constexpr float kRange = 35.f;
 
 struct LooseItem {
-    uint32_t id;
-    MmlVec3 velocity, spin;
+    MmlDroppedItem handoff;
     model_physics::ModelPtr model;
     JPH::BodyID body;
     bool wasActive = false;
@@ -46,18 +50,20 @@ bool ValidBounds(const MmlDroppedItem &item) {
 }
 
 JPH::BodyID CreateBody(const MmlDroppedItem &item, const LooseItem &loose) {
+    // Settling replaces the native flying actor with a pickup record. The
+    // pickup callback can change the pose, so take pose and motion from the
+    // same sample of the original flight.
+    const auto &initial = loose.handoff.phase == MML_DROP_FLYING ? loose.handoff : item;
     const V3 half = (Vec(item.bounds_max) - Vec(item.bounds_min)) * .5f;
-    return model_physics::CreateRigid(loose.model, {.position=Vec(item.position), .rotation=Rotation(item),
-        .velocity=Vec(loose.velocity), .spin=Vec(loose.spin), .mass=std::clamp(.65f + Len(half) * 4.f, .7f, 4.f),
+    return model_physics::CreateRigid(loose.model, {.position=Vec(initial.position), .rotation=Rotation(initial),
+        .velocity=Vec(initial.linear), .spin=Vec(initial.angular), .mass=std::clamp(.65f + Len(half) * 4.f, .7f, 4.f),
         .friction=.72f, .angularDamping=.28f, .layer=jolt_world::kLooseItem,
-        .response={.impulsePerDamage=.033f, .maxImpulse=3.f,
-                   .supportReboundPerDamage=.045f, .maxSupportRebound=2.2f,
-                   .supportSlidePerDamage=.03f, .maxSupportSlide=1.35f, .contactGraceSeconds=.15f}});
+        .response={.impulsePerDamage=.065f, .maxImpulse=4.5f, .contactGraceSeconds=.15f}});
 }
 
 void Release(const LooseItem &item) {
     model_physics::DestroyRigid(item.body);
-    mod::H->dropped_item_control(mod::M, item.id, 0);
+    mod::H->dropped_item_control(mod::M, item.handoff.id, 0);
 }
 
 void FollowHand(LooseItem &loose, const MmlDroppedItem &item, float dt) {
@@ -110,7 +116,7 @@ void Prepare(const V3 &player, float dt) {
     if (!Available()) return;
     std::erase_if(g_bodies, [&](LooseItem &loose) {
         MmlDroppedItem item{sizeof item};
-        const bool valid = mod::H->dropped_item_state(mod::M, loose.id, &item);
+        const bool valid = mod::H->dropped_item_state(mod::M, loose.handoff.id, &item);
         if (valid && Len(Vec(item.position) - player) <= kRange + 10.f) {
             if (item.phase == MML_DROP_FLYING) return false;
             if (loose.body.IsInvalid()) {
@@ -139,7 +145,7 @@ void Prepare(const V3 &player, float dt) {
             continue;
         }
         if (mod::H->dropped_item_control(mod::M, item.id, 1))
-            g_bodies.push_back({item.id, item.linear, item.angular, std::move(model)});
+            g_bodies.push_back({item, std::move(model)});
     }
 }
 
@@ -150,7 +156,6 @@ void Sync() {
         if (item.body.IsInvalid() || item.held) return false;
         const bool active = bodies.IsActive(item.body);
         if (!active && !item.wasActive) return false;
-        if (!active) model_physics::AlignSleepingBodyToNativeFloor(item.body, .10f);
         item.wasActive = active;
         JPH::RVec3 point;
         JPH::Quat rotation;
@@ -158,7 +163,7 @@ void Sync() {
         const V3 pos = jolt_world::ToWorld({point.GetX(), point.GetY(), point.GetZ()});
         const MmlVec3 position{pos.x, pos.y, pos.z};
         const float q[] = {rotation.GetW(), -rotation.GetX(), -rotation.GetY(), -rotation.GetZ()};
-        if (mod::H->dropped_item_pose(mod::M, item.id, &position, q)) return false;
+        if (mod::H->dropped_item_pose(mod::M, item.handoff.id, &position, q)) return false;
         Release(item);
         return true;
     });
@@ -185,10 +190,37 @@ std::string State() {
     for (const LooseItem &item : g_bodies) {
         const bool valid = !item.body.IsInvalid();
         const bool sleeping = valid && !jolt_world::Bodies().IsActive(item.body);
-        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"sleeping\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u}",
-                   out.size() == 1 ? "" : ",", item.id, item.held ? "true" : "false",
+        std::string floor;
+        if (valid) {
+            auto &bodies = jolt_world::Bodies();
+            JPH::RVec3 origin;
+            JPH::Quat rotation;
+            bodies.GetPositionAndRotation(item.body, origin, rotation);
+            JPH::Vec3 lowest(0, std::numeric_limits<float>::max(), 0);
+            for (V3 vertex : item.model->vertices) {
+                const JPH::Vec3 at = rotation * Jolt(vertex);
+                if (at.GetY() < lowest.GetY()) lowest = at;
+            }
+            const auto local = origin + lowest;
+            const auto point = jolt_world::ToWorld({local.GetX(), local.GetY(), local.GetZ()});
+            const auto from = point + V3{0,.4f,0}, to = point - V3{0,.4f,0};
+            MmlHit native{};
+            const bool hitNative = mod::H->world_ray(mod::M, &from.x, &to.x, MML_WORLD_STATIC, nullptr, &native);
+            const JPH::RRayCast ray{local + JPH::Vec3(0,.4f,0), JPH::Vec3(0,-.8f,0)};
+            JPH::RayCastResult hit;
+            const JPH::SpecifiedObjectLayerFilter statics(jolt_world::kStatic);
+            const bool hitJolt = jolt_world::System()->GetNarrowPhaseQueryNoLock().CastRay(ray, hit, {}, statics);
+            const float up = hitJolt ? bodies.GetTransformedShape(hit.mBodyID).GetWorldSpaceSurfaceNormal(
+                hit.mSubShapeID2, ray.GetPointOnRay(hit.mFraction)).GetY() : 0.f;
+            floor = Fmt(",\"low\":[%.6f,%.6f,%.6f],\"native_gap\":%s,\"solver_gap\":%s,"
+                        "\"solver_normal_y\":%.6f,\"handoff_phase\":%u",
+                point.x, point.y, point.z, hitNative ? Fmt("%.6f", point.y-native.pos[1]).c_str() : "null",
+                hitJolt ? Fmt("%.6f", -.4f+.8f*hit.mFraction).c_str() : "null", up, item.handoff.phase);
+        }
+        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"sleeping\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u%s}",
+                   out.size() == 1 ? "" : ",", item.handoff.id, item.held ? "true" : "false",
                    valid ? "true" : "false", sleeping ? "true" : "false", item.ragdollContacts,
-                   item.model->faces, model_physics::Shots(item.body));
+                   item.model->faces, model_physics::Shots(item.body), floor.c_str());
     }
     return out + "]";
 }

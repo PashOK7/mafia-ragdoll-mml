@@ -1333,3 +1333,46 @@ published model and projectile surface use the same corrected pose.
 Both labs passed the 41-check fixture, including stable poses before and after a shot.
 The offline Jolt fixture passed. The checked DLL (`9D7A1D6B…`) hot-reloaded in
 Mafia10Fixes, where three drops kept identical poses for 90 samples each.
+
+## 2026-12-06 — Road impact and rigid contact audit
+
+Audit baseline is `8f4cb3a` and the five December 6 changes through `219c45c`.
+
+| Change | Audit |
+|---|---|
+| `aeb8dd4` controller grips | Keep the SDK provider and owner-scoped constraints. This path creates no hands during ordinary vehicle impact. |
+| `333d894` dropped pickup lifecycle | Keep native pickup identity, ammo and controller release. Record pose and velocities together before native settling changes the pickup record. |
+| `72ab10d` shared model contact | Keep the shared model geometry, exact projectile triangle queries, and skeletal contact with anatomical inertia. Restore cached convex road-car parts in place of per-triangle prisms and exclude passive dogs outside the original focus radius. Pending dog impacts keep their own focus. Use closed convex pieces for hard props and leave soft hats on the shell policy. |
+| `3b0a7e8` corpse and grounded weapon | Keep the rotation and translation checks and scoped native ghost-collider release. Remove forced weapon rebound and continuous terrain position correction. |
+| `219c45c` settling-only lift | Remove the floor lift at the sleep transition. The final model pose comes directly from the solver. |
+
+Both floor queries agreed even when a test weapon's lowest point was over 35 cm below
+the road. This distinguished the contact failure from a discrepancy in scene height.
+The solver uses a 1 mm penetration allowance and separate rigid component contacts.
+Enhanced mesh-edge handling and additional position iterations are enabled for solid
+rigid profiles. The projectile applies one bounded impulse at the hit point.
+The contact pieces approximate concavities at physics resolution. The projectile
+surface remains the original visual triangles.
+
+The standard drop and prop suite passed all 42 live checks in each build, including
+the lowest visible vertex after the first and second landings, forward motion after
+the oblique shot and a stable sleep after both landings. The Jolt world fixture passed
+its contact-opening, impact, cabin and water cases.
+
+After the grouped owner incident, the fixture repeats three native hits on the same
+street with the Phantom. Limit catch-up to four 120 Hz solves in one native tick.
+On overruns the native proxies use the last simulated window with measured motion.
+Seated joints preserve their relative pose and velocities when the cabin advances
+into that window. Both builds completed the three-impact fixture. Peak wall time
+changed from 57.4 to 42.9 ms on 1.0 and from 37.1 to 35.1 ms on 1.2.
+The final replay on system Direct3D 8 peaked at 44.0 ms on 1.0.
+
+Released hats also publish the solver pose directly. Their thin-shell contact uses
+precise component contacts, and projectile tests use the same world pose as the
+visible surface. The earlier floor-position and visual-only corrections were removed.
+The final DLL (`ECEDD6CE…`) is verified in Mafia10Fixes. Both dropped-item suites
+and the Jolt fixture passed. The traffic and rail fixture passed on final 1.2.
+The Motel Clark dog fixtures passed on both builds with `463EBA40…`.
+The stationary eight-pellet headwear case passed on final 1.0. The running case
+remains unverified because the stock pedestrian stayed at its starting node.
+The host repository's audit journal links the run logs.

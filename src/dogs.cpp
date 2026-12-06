@@ -812,7 +812,7 @@ void PrepareStep(float dt,const V3 &player) {
             dog.pose=std::move(current);
             dog.captured=true;
             const V3 centre=Centre(dog);
-                if (Len(centre-player)<52.f)
+            if (Len(centre-player)<24.f)
                 jolt_world::AddFocus(centre-V3{4,3,4},centre+V3{4,3,4});
             continue;
         }

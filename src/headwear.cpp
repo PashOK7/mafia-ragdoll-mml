@@ -65,12 +65,8 @@ struct FallenHat {
     void *prop, *pedestrian, *model;
     bool wasDead;
     JPH::BodyID body;
-    V3 previous, drawn;
-    const hats::PropMesh *mesh;
-    float scale;
     V3 restLocal;
     bool touchedRagdoll=false;
-    bool reportedGround=false;
     bool sleeping=false;
     uint32_t releaseGroup=JPH::CollisionGroup::cInvalidGroup;
     unsigned releaseContacts=0;
@@ -115,48 +111,6 @@ void UpdateRelease(FallenHat &hat,bool asleep) {
         hat.releaseContacts,bi.GetLinearVelocity(hat.body).Length());
 }
 
-float Support(const FallenHat &hat,JPH::QuatArg rotation,V3 normal) {
-    const V3 local=F(rotation.Conjugated()*J(normal));
-    float reach=0.f;
-    for (const auto &vertex:hat.mesh->vertices) reach=std::max(reach,-Dot(local,vertex));
-    return reach*hat.scale;
-}
-
-bool StaticFloor(V3 from,V3 to,MmlHit &hit) {
-    return H->world_ray(M,&from.x,&to.x,MML_WORLD_STATIC,nullptr,&hit) &&
-           hit.normal[1]>.5f && (hit.flags>>24)!=31 && (hit.flags>>24)!=44;
-}
-
-float DrawClearance(const FallenHat &hat,V3 pos,JPH::QuatArg q) {
-    const float low=pos.y-Support(hat,q,{0,1,0});
-    MmlHit ground{};
-    if (!StaticFloor(pos+V3{0,.025f,0},{pos.x,low-.045f,pos.z},ground)) return 0;
-    constexpr float gap=.004f;
-    const V3 normal{ground.normal[0],ground.normal[1],ground.normal[2]};
-    const V3 surface{ground.pos[0],ground.pos[1],ground.pos[2]};
-    float lift=(Support(hat,q,normal)+gap-Dot(pos-surface,normal))/normal.y;
-
-    // At a slope change the central ray's plane can miss a low edge.
-    // Probe the lowest rendered point in each quadrant of the footprint.
-    std::array<V3,4> lowest{};
-    std::array<bool,4> found{};
-    for (const auto &v:hat.mesh->vertices) {
-        const V3 offset=F(q*J(v))*hat.scale;
-        const unsigned quadrant=(offset.x>=0 ? 1u : 0u)+(offset.z>=0 ? 2u : 0u);
-        if (!found[quadrant] || offset.y<lowest[quadrant].y) {
-            found[quadrant]=true;
-            lowest[quadrant]=offset;
-        }
-    }
-    for (size_t i=0;i<lowest.size();++i) {
-        if (!found[i]) continue;
-        const V3 point=pos+lowest[i];
-        if (StaticFloor(point+V3{0,.042f,0},point-V3{0,.012f,0},ground))
-            lift=std::max(lift,ground.pos[1]+gap/ground.normal[1]-point.y);
-    }
-    return std::clamp(lift,0.f,.05f);
-}
-
 bool ShapeClear(const JPH::Shape *shape,JPH::QuatArg rotation,V3 position,
                 const JPH::BodyFilter &filter={}) {
     const auto transform=JPH::RMat44::sRotationTranslation(rotation,J(jolt_world::ToJolt(position)))
@@ -175,7 +129,7 @@ model_physics::ModelPtr Cook(const HatModel &model,float scale) {
     model_physics::Surface surface;
     for (V3 v : model.mesh.vertices) surface.vertices.push_back(v * scale);
     surface.indices.assign(model.mesh.indices.begin(), model.mesh.indices.end());
-    return model_physics::Cook(surface, model_physics::Kind::Rigid, .002f);
+    return model_physics::Cook(surface, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
 }
 
 void Remove(const FallenHat &hat) {
@@ -323,40 +277,8 @@ void Sync(float dt) {
                     hat.flightSamples,Dot(travelled,hat.flightAxis),travelled.y,speed,hat.flightTime);
             }
         }
-        if (pos.y<hat.previous.y) {
-            // The nearby visual-mesh cache does not contain every native floor.
-            // Check the path before the render transform is committed.
-            const float reach=Support(hat,q,{0,1,0});
-            const V3 from=hat.previous+V3{0,.025f,0};
-            const V3 to=pos-V3{0,reach,0};
-            MmlHit ground{};
-            if (StaticFloor(from,to,ground)) {
-                V3 n{ground.normal[0],ground.normal[1],ground.normal[2]};
-                const float support=Support(hat,q,n);
-                const V3 surface{ground.pos[0],ground.pos[1],ground.pos[2]};
-                const float penetration=support-Dot(pos-surface,n);
-                if (penetration>.008f) {
-                    pos+=n*penetration;
-                    auto velocity=bi.GetLinearVelocity(hat.body);
-                    const auto normal=J(n);
-                    velocity-=normal*std::min(0.f,velocity.Dot(normal));
-                    bi.SetPosition(hat.body,J(jolt_world::ToJolt(pos)),JPH::EActivation::DontActivate);
-                    bi.SetLinearVelocity(hat.body,velocity);
-                    if (!hat.reportedGround) {
-                        hat.reportedGround=true;
-                        Log("headwear native ground support at %.3f %.3f %.3f, correction %.3f m",
-                            surface.x,surface.y,surface.z,penetration);
-                    }
-                }
-            }
-        }
-        hat.previous=pos;
-        // Leave the sleeping body and its contact manifold in Jolt. Move
-        // only the rendered surface clear of the asphalt's depth plane.
-        hat.drawn=pos+V3{0,DrawClearance(hat,pos,q),0};
         const Q rotation{q.GetW(),-q.GetX(),-q.GetY(),-q.GetZ()};
-        if (H->prop_place(M,hat.prop,&hat.drawn.x,&rotation.w,0))
-            model_physics::SetVisualOffset(hat.body,hat.drawn-pos);
+        H->prop_place(M,hat.prop,&pos.x,&rotation.w,0);
     }
 }
 
@@ -503,7 +425,7 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
         return false;
     }
     FallenHat hat{prop,body.pedestrian ? body.actor : nullptr,body.model,
-                  body.pedestrian && !body.puppet,id,position,position,&mount.model->mesh,mount.scale,mount.restLocal};
+                  body.pedestrian && !body.puppet,id,mount.restLocal};
     hat.releaseGroup=ownerGroup;
     hat.flightStart=position;
     const auto &fit=body.hatFit;

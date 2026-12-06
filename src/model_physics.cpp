@@ -21,6 +21,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -36,7 +38,6 @@ struct Body {
     Response response;
     std::chrono::steady_clock::time_point created;
     unsigned shots = 0;
-    V3 visualOffset{};
 };
 std::unordered_map<uint32_t, Body> g_bodies;
 struct Push { V3 impulse, point; };
@@ -63,6 +64,97 @@ JPH::RefConst<JPH::Shape> Hull(std::span<const V3> points, float radius) {
     return shape.IsValid() ? shape.Get() : JPH::RefConst<JPH::Shape>{};
 }
 
+using Face = std::array<V3, 3>;
+
+V3 Centroid(const Face &face) { return (face[0] + face[1] + face[2]) * (1.f / 3.f); }
+
+void AddShellPoints(std::vector<V3> &points, const Face &face, float thickness) {
+    const auto offset = Norm(Cross(face[1] - face[0], face[2] - face[0])) * (.5f * thickness);
+    for (V3 vertex : face) {
+        points.push_back(vertex + offset);
+        points.push_back(vertex - offset);
+    }
+}
+
+void FitSolidParts(std::span<const Face> faces, std::span<size_t> indices, float thickness,
+                   JPH::StaticCompoundShapeSettings &parts) {
+    std::vector<V3> points;
+    points.reserve(indices.size() * 6);
+    for (const size_t index : indices)
+        points.insert(points.end(), faces[index].begin(), faces[index].end());
+    auto shape = Hull(points, .001f);
+    if (!shape || shape->GetVolume() < 1e-10f) {
+        points.clear();
+        for (const size_t index : indices) AddShellPoints(points, faces[index], thickness);
+        shape = Hull(points, 0.f);
+    }
+    if (shape) {
+        const auto *hull = static_cast<const JPH::ConvexHullShape *>(shape.GetPtr());
+        // A face well inside the hull marks a recess or passage. Subdivide
+        // there before using the enclosure as solid collision.
+        const float maxFill = .006f;
+        const bool concave = indices.size() > 2 && std::ranges::any_of(indices, [&](size_t index) {
+            const auto center = J(Centroid(faces[index])) - hull->GetCenterOfMass();
+            return std::ranges::all_of(hull->GetPlanes(), [&](const JPH::Plane &plane) {
+                return plane.SignedDistance(center) < -maxFill;
+            });
+        });
+        if (!concave) {
+            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
+            return;
+        }
+    }
+    if (indices.size() < 2) return;
+    const auto extent = [&] {
+        JPH::AABox bounds;
+        for (const size_t index : indices) bounds.Encapsulate(J(Centroid(faces[index])));
+        return bounds.GetSize();
+    }();
+    const int axis = extent.GetHighestComponentIndex();
+    const size_t middle = indices.size() / 2;
+    std::nth_element(indices.begin(), indices.begin() + middle, indices.end(), [&](size_t a, size_t b) {
+        return J(Centroid(faces[a]))[axis] < J(Centroid(faces[b]))[axis];
+    });
+    FitSolidParts(faces, indices.first(middle), thickness, parts);
+    FitSolidParts(faces, indices.subspan(middle), thickness, parts);
+}
+
+void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
+                    JPH::StaticCompoundShapeSettings &parts) {
+    if (contact == RigidContact::Shell) {
+        std::vector<V3> points;
+        points.reserve(6);
+        for (const auto &face : faces) {
+            points.clear();
+            AddShellPoints(points, face, thickness);
+            if (const auto shape = Hull(points, 0.f))
+                parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
+        }
+        return;
+    }
+    // Weld across material seams. Disconnected panels keep their openings
+    // instead of being wrapped by a single hull for the whole model.
+    std::vector<size_t> parent(faces.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    auto root = [&](size_t item) {
+        while (item != parent[item]) {
+            parent[item] = parent[parent[item]];
+            item = parent[item];
+        }
+        return item;
+    };
+    std::map<std::array<float, 3>, size_t> byPosition;
+    for (size_t i = 0; i < faces.size(); ++i) {
+        for (const auto &vertex : faces[i]) {
+            const auto [it, fresh] = byPosition.try_emplace({vertex.x, vertex.y, vertex.z}, i);
+            if (!fresh) parent[root(i)] = root(it->second);
+        }
+    }
+    std::map<size_t, std::vector<size_t>> components;
+    for (size_t i = 0; i < faces.size(); ++i) components[root(i)].push_back(i);
+    for (auto &[_, indices] : components) FitSolidParts(faces, indices, thickness, parts);
+}
+
 bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fraction) {
     auto &bodies = jolt_world::Bodies();
     JPH::RVec3 pos;
@@ -81,6 +173,8 @@ bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fract
     return true;
 }
 
+// A flexible accessory can store energy under compression and rebound.
+// Rigid items transfer the incident impulse through the solver contacts.
 V3 SupportNormal(JPH::BodyID id, const Model &model) {
     auto &bodies = jolt_world::Bodies();
     JPH::RVec3 origin;
@@ -134,14 +228,13 @@ JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float ra
     return Hull(contact, radius);
 }
 
-ModelPtr Cook(const Surface &surface, Kind kind, float thickness) {
+ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact rigidContact) {
     if (surface.indices.size() % 3 || surface.indices.size() / 3 > kMaxFaces ||
         !std::isfinite(thickness) || thickness <= 0) return {};
     auto model = std::make_shared<Model>();
     model->kind = kind;
     JPH::TriangleList triangles;
-    JPH::StaticCompoundShapeSettings parts;
-    std::vector<V3> prism(6);
+    std::vector<Face> faces;
     for (size_t i = 0; i < surface.indices.size(); i += 3) {
         const auto ia = surface.indices[i], ib = surface.indices[i + 1], ic = surface.indices[i + 2];
         if (std::max({ia, ib, ic}) >= surface.vertices.size()) return {};
@@ -149,12 +242,7 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness) {
         const V3 normal = Cross(b - a, c - a);
         const float area2 = Len(normal);
         if (!Finite(a) || !Finite(b) || !Finite(c) || area2 < 1e-8f || !std::isfinite(area2)) continue;
-        if (kind == Kind::Rigid) {
-            const V3 offset = normal * (thickness * .5f / area2);
-            prism = {a + offset, b + offset, c + offset, a - offset, b - offset, c - offset};
-            const auto part = Hull(prism, 0.f);
-            if (part) parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), part);
-        }
+        if (kind == Kind::Rigid) faces.push_back({a, b, c});
         triangles.emplace_back(J(a), J(b), J(c));
         model->vertices.insert(model->vertices.end(), {a, b, c});
     }
@@ -163,6 +251,8 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness) {
     if (kind == Kind::Skeletal) {
         model->collider = SkeletalContact(model->vertices, thickness * .5f);
     } else {
+        JPH::StaticCompoundShapeSettings parts;
+        CookRigidParts(faces, thickness, rigidContact, parts);
         auto compound = parts.Create();
         if (compound.IsValid()) model->collider = compound.Get();
     }
@@ -170,15 +260,6 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness) {
     if (!model->collider || !mesh.IsValid()) return {};
     model->triangles = mesh.Get();
     return model;
-}
-
-ModelPtr CookRigidSoup(std::span<const V3> triangles, float thickness) {
-    if (triangles.size() > 3 * kMaxFaces) return {};
-    Surface surface;
-    surface.vertices.assign(triangles.begin(), triangles.end());
-    surface.indices.resize(triangles.size());
-    for (uint32_t i = 0; i < surface.indices.size(); ++i) surface.indices[i] = i;
-    return Cook(surface, Kind::Rigid, thickness);
 }
 
 JPH::RefConst<JPH::Shape> CookTwoSidedMesh(std::span<const V3> points) {
@@ -230,22 +311,6 @@ float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, fl
             lift = std::max(lift, hit.pos[1] + .003f - point.y);
     }
     return lift;
-}
-
-void AlignSleepingBodyToNativeFloor(JPH::BodyID id, float maxDepth) {
-    const auto model = g_bodies.find(id.GetIndexAndSequenceNumber());
-    if (model == g_bodies.end() || model->second.model->kind != Kind::Rigid) return;
-    auto &physics = jolt_world::Bodies();
-    if (physics.IsActive(id) || physics.GetMotionType(id) != JPH::EMotionType::Dynamic) return;
-    JPH::RVec3 origin;
-    JPH::Quat rotation;
-    physics.GetPositionAndRotation(id, origin, rotation);
-    const auto point = jolt_world::ToWorld(V(origin));
-    const float lift = NativeFloorLift(*model->second.model, rotation, point, maxDepth);
-    // Let contact solve and sleep naturally before correcting shallow penetration.
-    // Moving an active body away from its contacts every frame can keep it rocking.
-    if (lift > .002f)
-        physics.SetPosition(id, origin + JPH::Vec3(0,lift,0), JPH::EActivation::DontActivate);
 }
 
 ModelPtr RigidFrame(void *frame) {
@@ -360,16 +425,16 @@ void Register(JPH::BodyID body, ModelPtr model, const Response &response) {
 }
 void Remove(JPH::BodyID body) { g_bodies.erase(body.GetIndexAndSequenceNumber()); }
 
-void SetVisualOffset(JPH::BodyID body, V3 worldOffset) {
-    const auto it = g_bodies.find(body.GetIndexAndSequenceNumber());
-    if (it != g_bodies.end()) it->second.visualOffset = worldOffset;
-}
-
 JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body) {
     if (!model || model->kind != Kind::Rigid || !jolt_world::Running()) return {};
     JPH::BodyCreationSettings settings(model->collider, J(jolt_world::ToJolt(body.position)), body.rotation,
                                        JPH::EMotionType::Dynamic, body.layer);
     settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+    // Keep support points on the individual convex components and ignore
+    // the internal edges between adjacent triangles of the street.
+    settings.mUseManifoldReduction = false;
+    settings.mEnhancedInternalEdgeRemoval = true;
+    settings.mNumPositionStepsOverride = 8;
     settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
     settings.mMassPropertiesOverride.mMass = body.mass;
     settings.mAngularVelocity = J(body.spin);
@@ -394,7 +459,7 @@ void DestroyRigid(JPH::BodyID body) {
 
 bool TracePart(JPH::BodyID body, V3 start, V3 delta, float *fraction) {
     const auto it = g_bodies.find(body.GetIndexAndSequenceNumber());
-    return it != g_bodies.end() && RayBody(body, *it->second.model, start - it->second.visualOffset, delta, fraction);
+    return it != g_bodies.end() && RayBody(body, *it->second.model, start, delta, fraction);
 }
 
 bool HasSurface(JPH::BodyID body) { return g_bodies.contains(body.GetIndexAndSequenceNumber()); }
@@ -406,7 +471,7 @@ bool Trace(V3 start, V3 direction, float distance, Hit *hit) {
     for (const auto &[value, body] : g_bodies) {
         if (body.model->kind != Kind::Rigid || !(body.response.reactions & Projectiles)) continue;
         const JPH::BodyID id(value);
-        if (RayBody(id, *body.model, start - body.visualOffset, direction * distance, &fraction)) {
+        if (RayBody(id, *body.model, start, direction * distance, &fraction)) {
             hit->body = id;
             hit->distance = distance * fraction;
         }
@@ -422,7 +487,6 @@ bool Shot(JPH::BodyID id, V3 direction, V3 point, float damage) {
     if (bodies.GetMotionType(id) != JPH::EMotionType::Dynamic) return false;
     auto &body = it->second;
     const auto &r = body.response;
-    point -= body.visualOffset;
     ++body.shots;
     float strength = std::clamp(damage * r.impulsePerDamage, 0.f, r.maxImpulse);
     V3 impulse = direction * strength;

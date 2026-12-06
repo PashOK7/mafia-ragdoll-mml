@@ -10,6 +10,7 @@
 
 namespace model_physics {
 enum class Kind { Rigid, Skeletal };
+enum class RigidContact { Solid, Shell };
 
 struct Surface {
     std::vector<V3> vertices;
@@ -25,13 +26,12 @@ struct Model {
 using ModelPtr = std::shared_ptr<const Model>;
 
 // Collision geometry and exact projectile surface in the body frame.
-ModelPtr Cook(const Surface &surface, Kind kind, float thickness = .004f);
-ModelPtr CookRigidSoup(std::span<const V3> triangles, float thickness);
+ModelPtr Cook(const Surface &surface, Kind kind, float thickness = .004f,
+              RigidContact rigidContact = RigidContact::Solid);
 JPH::RefConst<JPH::Shape> CookTwoSidedMesh(std::span<const V3> triangles);
 JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float radius, float padding = 0.f);
 ModelPtr Scale(ModelPtr model, float scale);
 float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth);
-void AlignSleepingBodyToNativeFloor(JPH::BodyID body, float maxDepth);
 ModelPtr RigidFrame(void *frame);
 // Mark separately simulated attachments so neither solver nor ray sees a
 // second copy of their surface in the parent articulation.
@@ -45,6 +45,7 @@ enum Reaction : uint32_t { Projectiles = 1u, Blasts = 2u, SolidLivingContact = 4
 struct Response {
     float impulsePerDamage = .018f;
     float maxImpulse = 2.2f;
+    // Optional compliance for soft accessories resting on a surface.
     float supportReboundPerDamage = 0.f;
     float maxSupportRebound = 0.f;
     float supportSlidePerDamage = 0.f;
@@ -71,7 +72,6 @@ struct Hit {
 
 void Register(JPH::BodyID body, ModelPtr model, const Response &response = {});
 void Remove(JPH::BodyID body);
-void SetVisualOffset(JPH::BodyID body, V3 worldOffset);
 JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body);
 void DestroyRigid(JPH::BodyID body);
 bool Trace(V3 start, V3 direction, float distance, Hit *hit);

@@ -239,7 +239,8 @@ def check(game):
                 continue
             checked.add(column)
             support=game.call('world.ground',at=[x,y+.18,z])['height']
-            assert y>=support+.001,(model,[x,y,z],support)
+            # The bridge rounds the floor to millimetres. A brim may rest directly against it.
+            assert y>=support-.0005,(model,[x,y,z],support)
             if len(checked)==5:
                 break
 

@@ -116,7 +116,7 @@ void SetCabinGoneListener(CabinGoneFn fn);
 // Told when a cabin jumped (the car teleported: a script, a respawn) from one pose to another (Jolt's space), after
 // its body was put there: whatever sits in it is to be carried the same way.
 using CabinJumpFn = void (*)(const void *car, const JPH::Vec3 &fromPos, const JPH::Quat &fromRot, const JPH::Vec3 &toPos,
-                             const JPH::Quat &toRot);
+                             const JPH::Quat &toRot, bool keepMotion);
 void SetCabinJumpListener(CabinJumpFn fn);
 
 // What the bodies did to each car in the last step. A car with a known mass (Mover::mass) is a dynamic body of that

@@ -579,9 +579,7 @@ JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t *wheels = nul
         JPH::RefConst<JPH::Shape> hull;
         auto cached = previous.find(revision);
         if (revision && cached != previous.end()) hull = cached->second;
-        else if (!m.nativeWheels || i >= m.nativeWheels->size() || !(*m.nativeWheels)[i]) {
-            if (const auto model = model_physics::CookRigidSoup(part, .012f)) hull = model->collider;
-        } else {
+        else {
             JPH::Array<JPH::Vec3> pts;
             pts.reserve(part.size());
             for (const V3 &p : part) pts.push_back(J(p));
@@ -683,8 +681,16 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
     return &g_kinematic.emplace(m.key, nk).first->second;
 }
 
-void ApplyKinematics(float dt, const std::vector<smoke::Mover> &movers) {
+void BeginMotionWindow(JPH::BodyInterface &bodies, const Kinematic &body, V3 position,
+                       JPH::QuatArg rotation, float fraction) {
+    const V3 start = body.pos + (position - body.pos) * fraction;
+    bodies.SetPositionAndRotation(body.body, J(start), body.rot.SLERP(rotation, fraction),
+                                  JPH::EActivation::Activate);
+}
+
+void ApplyKinematics(float dt, float step, const std::vector<smoke::Mover> &movers) {
     JPH::BodyInterface &bi = Bodies();
+    const float skipped = dt > step ? (dt - step) / dt : 0.f;
     g_tick++;
     for (const smoke::Mover &m : movers) {
         V3 pos; JPH::Quat rot; unsigned version;
@@ -702,14 +708,14 @@ void ApplyKinematics(float dt, const std::vector<smoke::Mover> &movers) {
             if (jump) {
                 bi.SetPositionAndRotation(k.body, J(pos), rot, JPH::EActivation::Activate);
             } else {
-                bi.SetPositionAndRotation(k.body, J(k.pos), k.rot, JPH::EActivation::Activate);
+                BeginMotionWindow(bi, k, pos, rot, skipped);
                 JPH::Quat dq = (rot * k.rot.Conjugated()).Normalized();
                 if (dq.GetW() < 0) dq = -dq;
                 JPH::Vec3 axis;
                 float angle;
                 dq.GetAxisAngle(axis, angle);
                 if (angle > 1e-6f) w = axis * (angle / dt);
-                JPH::Vec3 comOffset = k.rot * bi.GetShape(k.body)->GetCenterOfMass();
+                JPH::Vec3 comOffset = bi.GetRotation(k.body) * bi.GetShape(k.body)->GetCenterOfMass();
                 v = J(pos - k.pos) * (1.0f / dt) + w.Cross(comOffset);
             }
             bi.SetLinearAndAngularVelocity(k.body, v, w);
@@ -728,7 +734,8 @@ void ApplyKinematics(float dt, const std::vector<smoke::Mover> &movers) {
             k.seen = g_tick;
             continue;   // (k.pos, k.rot: where the body is)
         } else {
-            bi.MoveKinematic(k.body, J(pos), rot, dt);
+            if (skipped > 0) BeginMotionWindow(bi, k, pos, rot, skipped);
+            bi.MoveKinematic(k.body, J(pos), rot, step);
             k.still = false;
         }
         k.pos = pos;
@@ -832,8 +839,9 @@ JPH::RefConst<JPH::Shape> CabinShape(const smoke::Mover &m) {
     return TwoSidedMesh(fallback);
 }
 
-void ApplyCabins(float dt, const std::vector<smoke::Mover> &movers) {
+void ApplyCabins(float dt, float step, const std::vector<smoke::Mover> &movers) {
     JPH::BodyInterface &bi = Bodies();
+    const float skipped = dt > step ? (dt - step) / dt : 0.f;
     for (const smoke::Mover &m : movers) {
         if (m.kind != smoke::Mover::HULL || !g_cabinWanted.count(m.key)) continue;
         V3 pos; JPH::Quat rot; unsigned version;
@@ -864,6 +872,7 @@ void ApplyCabins(float dt, const std::vector<smoke::Mover> &movers) {
             JPH::BodyID id = bi.CreateAndAddBody(s, JPH::EActivation::Activate);
             if (id.IsInvalid()) continue;
             g_cabins[m.key] = Kinematic{id, version, g_tick, pos};
+            g_cabins[m.key].rot = rot;
             g_cabins[m.key].backedWreck = m.wreckInterior != nullptr;
             continue;
         }
@@ -874,11 +883,20 @@ void ApplyCabins(float dt, const std::vector<smoke::Mover> &movers) {
             bi.GetPositionAndRotation(k.body, fromPos, fromRot);
             bi.SetPositionAndRotation(k.body, J(pos), rot, JPH::EActivation::Activate);
             JLOG("jolt: car %p's cabin jumped %.2f m (dt %.3f): its seated carried with it", m.key, Len(pos - k.pos), dt);
-            if (g_cabinJump) g_cabinJump(m.key, fromPos, fromRot, JPH::Vec3(J(pos)), rot);
+            if (g_cabinJump) g_cabinJump(m.key, fromPos, fromRot, JPH::Vec3(J(pos)), rot, false);
         } else {
-            bi.MoveKinematic(k.body, J(pos), rot, dt);
+            if (skipped > 0) {
+                JPH::RVec3 fromPos;
+                JPH::Quat fromRot;
+                bi.GetPositionAndRotation(k.body, fromPos, fromRot);
+                BeginMotionWindow(bi, k, pos, rot, skipped);
+                if (g_cabinJump)
+                    g_cabinJump(m.key, fromPos, fromRot, bi.GetPosition(k.body), bi.GetRotation(k.body), true);
+            }
+            bi.MoveKinematic(k.body, J(pos), rot, step);
         }
         k.pos = pos;
+        k.rot = rot;
         k.seen = g_tick;
     }
     for (auto it = g_cabins.begin(); it != g_cabins.end();) {
@@ -1048,6 +1066,9 @@ bool Start(LogFn log, const V3 &around, std::string *err) {
     w->system = std::make_unique<JPH::PhysicsSystem>();
     w->system->Init(16384, 0, 16384, 8192, w->bp, w->vsBp, w->pairs);
     JPH::PhysicsSettings ps = w->system->GetPhysicsSettings();
+    // The shared world resolves millimetre-scale rigid model contacts as well
+    // as human segments. Jolt's 2 cm default can swallow a thin weapon surface.
+    ps.mPenetrationSlop = .001f;
     ps.mNumVelocitySteps = 12;   // jointed bodies: more iterations than the default 10
     ps.mNumPositionSteps = 4;
     w->system->SetPhysicsSettings(ps);
@@ -1247,19 +1268,23 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     Recentre(player);
     SetSceneryFocus(player);
     ApplyScenery();
-    ApplyKinematics(dt, movers);
-    ApplyCabins(dt, movers);
+    // Keep at most four 120 Hz substeps per native tick. Otherwise an expensive
+    // contact increases the next tick's interval and asks for even more solves.
+    // Follow the most recent window of the native movement at its measured speed.
+    constexpr int maxCollisionSteps = 4;
+    constexpr float substepsPerSecond = 120.f;
+    const float step = std::min(dt, maxCollisionSteps / substepsPerSecond);
+    ApplyKinematics(dt, step, movers);
+    ApplyCabins(dt, step, movers);
     if (attachSeats) attachSeats();
     if (dt <= 0) { g_occupantCabins.clear(); return; }
-    // Integrate the same mission interval used for mover velocities and recovery timers.
-    // The host bounds mission ticks below 200 ms. Keep each collision substep at most 1/120 s.
-    int collisionSteps = std::max(1, (int)std::ceil(dt * 120.0f - 1e-3f));
+    const int collisionSteps = std::max(1, (int)std::ceil(step * substepsPerSecond - 1e-3f));
     double t0 = Now();
     RememberVelocities();
-    ApplyPersonPushes(dt);
-    ApplyWater(dt);
+    ApplyPersonPushes(step);
+    ApplyWater(step);
     for (auto &entry : g_holder) entry.second.touching = false;
-    JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
+    JPH::EPhysicsUpdateError e = g_w->system->Update(step, collisionSteps, g_w->temp.get(), g_w->jobs.get());
     // Restoring collisions while the driver overlaps Tommy can prop up the
     // pelvis or push it across the street after the hands have let go.
     for (auto it = g_holder.begin(); it != g_holder.end();) {
