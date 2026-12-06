@@ -96,6 +96,7 @@ returns him to world coordinates. A fall over open air keeps its downward speed.
 | Tab | Setting | What |
 |---|---|---|
 | Bodies | Ragdolls | off releases living actors and stops the physics world. On resumes tracking and adopts nearby dead bodies |
+| | Tommy ragdoll on F8 | opt in to toggle Tommy's ragdoll on foot. Press F8 again to get up |
 | | Cars knock down | cars knock living people over as ragdolls (the player too) |
 | | Cars feel bodies | cars are slowed by the bodies they push |
 | | Bullets push bodies | bullets strike the bodies on the ground |

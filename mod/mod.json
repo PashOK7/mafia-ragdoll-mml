@@ -15,6 +15,7 @@
         "title": "Bodies",
         "controls": [
           {"key": "enabled", "label": "Ragdolls"},
+          {"key": "player_ragdoll_f8", "label": "Tommy ragdoll on F8"},
           {"key": "car_knockdown", "label": "Cars knock down"},
           {"key": "car_feel", "label": "Cars feel bodies"},
           {"key": "bullets", "label": "Bullets push bodies"},

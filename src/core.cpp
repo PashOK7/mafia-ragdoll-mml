@@ -73,6 +73,7 @@ struct Config {
     float radius = 0.3f;          // m: the parts this close to a blow share the rest
     float remember = 0.3f;        // s: bullets in someone alive given to his body if he dies within this
     bool draw = false;            // the bodies drawn (debug)
+    bool playerRagdollF8 = false;
     bool traceToDisk = false;     // optional export of the pedestrian contact diagnostics
     bool blastKnockdown = true;   // use physics for Tommy's native heavy blast fall
     float blast = 1.0f;           // the blast's push times this (a grenade's 400 of force: 12 m/s at its centre)
@@ -3412,12 +3413,31 @@ void OnWorldReset(const char *reason) {
     // A same-mission load can keep frames alive. FrameGone still removes their watches when they die.
 }
 
+void PlayerRagdollKey(void *) {
+    if (!g_cfg.playerRagdollF8 || !g_cfg.enabled || H->mission_state() != MML_MISSION_RUNNING) return;
+    void *player = PlayerActor();
+    if (!player || IsDead(player) || HumanMotionOf(player).vehicle || SeatCarOf(player)) return;
+    if (Ragdoll *body = Find(player)) {
+        if (body->puppet) {
+            GetUp(player, body);
+            Drop(player);
+        }
+    } else {
+        V3 point;
+        if (PlayerBodyPoint(&point)) return;
+        std::string err;
+        if (!Start(player, true, &err)) LOG("F8 could not start a player ragdoll: %s", err.c_str());
+    }
+}
+
 void Settings() {
     auto num = [](const char *k, float def) { return static_cast<float>(H->config_number(M, k, def)); };
     auto flag = [](const char *k, bool def) { return H->config_number(M, k, def ? 1 : 0) != 0; };
     Config d;
     const bool wasEnabled = g_cfg.enabled;
     g_cfg.enabled = flag("enabled", d.enabled);
+    g_cfg.playerRagdollF8 = flag("player_ragdoll_f8", d.playerRagdollF8);
+    if (g_cfg.playerRagdollF8) H->hotkey(M, "F8", PlayerRagdollKey, nullptr);
     if (!wasEnabled && g_cfg.enabled) model_physics::InstallProps();
     if (wasEnabled && !g_cfg.enabled) {
         auto restore = [] { RestorePullArms(); };

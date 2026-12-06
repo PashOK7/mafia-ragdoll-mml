@@ -1420,3 +1420,15 @@ host can play the original material-specific landing sound.
 The clean host and provider passed nine live checks per build, including
 the magazine geometry, both casing sounds, road support and impulse wakeup.
 Mafia10Fixes loaded provider `C22342D5…` with its paired host.
+
+## 2026-12-06 — Optional F8 control for Tommy
+
+`player_ragdoll_f8` is off by default. When enabled in the Bodies tab, the
+loader's F8 hotkey starts a living player ragdoll on foot. A second press
+hands Tommy back through the normal get-up path. The hotkey leaves seated
+or dead players, paused missions and automatic knockdowns alone.
+
+Eight live checks and the settings layout passed on each retail build.
+Mafia10Fixes hot-loaded `9015F4EC…` as generation 2 in PID 26504 and
+registered F8 with the setting enabled. Rollback files are under
+`MafiaModLoader/build/ragdoll-f8-20261206/owner-before/`.
