@@ -11,12 +11,12 @@
 #include "articulation.h"
 #include "joint_resistance.h"
 #include "model_skeleton.h"
+#include "model_physics.h"
 #include "mod.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
-#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
@@ -80,7 +80,12 @@ using Skeleton=std::array<Transform,BoneCount>;
 struct Pose { std::array<Local,BoneCount> local; Skeleton world; };
 struct HeadInfluence { V3 local; float weight; Bone bone; };
 using HeadVertex=std::array<HeadInfluence,2>; // stock LS3D skins have at most two influences
-struct DogModel { Skeleton rest{}; std::vector<HeadVertex> head; };
+struct DogModel {
+    Skeleton rest{};
+    std::vector<HeadVertex> head;
+    std::vector<model_physics::ModelPtr> surfaces;
+};
+std::array<Transform,PartCount> PartPose(const Skeleton &pose);
 struct Link { V3 offset; M3 rotation; };
 struct Shot { V3 pos{}, dir{}; float damage=0, remaining=0; };
 struct SavedPart { V3 position; Q rotation; V3 velocity,angularVelocity; };
@@ -112,7 +117,7 @@ struct Dog {
     bool captured=false, renderPose=false, releaseMotors=false;
     unsigned seen=0;
     float age=0, poseError=0;
-    float knockTime=0.f, recovery=0.f, quiet=0.f;
+    float knockTime=0.f, groundWait=0.f, recovery=0.f, quiet=0.f;
     float shotBudgetUsed=0.f,lastShotImpulse=0.f;
     std::array<float,PartCount> localShotUsed{};
     uint32_t modelTag=0;
@@ -230,6 +235,18 @@ bool Bind(Dog &d) {
         rig.rest[i]=world[indices[i]];
     }
     ReadHead(file,rig);
+    if (MML_HAS(host, frame_meshes)) {
+        const auto rest = PartPose(rig.rest);
+        std::array<model_physics::PartRest,PartCount> positions{};
+        std::vector<model_physics::BonePart> binding;
+        binding.reserve(PartCount + 1);
+        for (int i=0;i<PartCount;++i) {
+            positions[i]={rest[i].pos,rest[i].basis};
+            binding.push_back({bones[parts[i].frame].name,i});
+        }
+        binding.push_back({bones[Back].name,ChestPart});
+        rig.surfaces=model_physics::SkeletalFrame(d.model,binding,positions);
+    }
     d.rig=&rigs.emplace(file,std::move(rig)).first->second;
     return true;
 }
@@ -270,7 +287,11 @@ void Restore(Dog &d) {
 void Remove(Dog &d) {
     Restore(d);
     if (d.body && jolt_world::Running()) {
-        for (int i=0;i<PartCount;++i) jolt_world::ClearFloat(d.body->GetBodyID(i));
+        for (int i=0;i<PartCount;++i) {
+            const auto body=d.body->GetBodyID(i);
+            jolt_world::ClearFloat(body);
+            model_physics::Remove(body);
+        }
         d.body->RemoveFromPhysicsSystem(false);
     }
     d.body=nullptr;
@@ -350,19 +371,8 @@ JPH::RefConst<JPH::Shape> HeadShape(Dog &dog,const Transform &body,float length,
 
     // Jolt lets resting shapes sink by its contact slop. Pad the hull in
     // multiple directions so the muzzle stays supported when the head rolls.
-    constexpr V3 directions[]={
-        {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1},
-        {1,1,1},{1,1,-1},{1,-1,1},{1,-1,-1},{-1,1,1},{-1,1,-1},{-1,-1,1},{-1,-1,-1},
-    };
     const float padding=jolt_world::System()->GetPhysicsSettings().mPenetrationSlop+.002f;
-    JPH::Array<JPH::Vec3> points;
-    points.reserve(dog.headPoints.size()*std::size(directions));
-    for (V3 dir:directions) {
-        const V3 offset=Norm(dir)*padding;
-        for (V3 p:dog.headPoints) points.push_back(Vec(p+offset));
-    }
-    const auto shape=JPH::ConvexHullShapeSettings(points,.003f*scale).Create();
-    if (shape.IsValid()) return shape.Get();
+    if (const auto shape=model_physics::SkeletalContact(dog.headPoints,.003f*scale,padding)) return shape;
     dog.headPoints.clear();
     mod::Warn("dog rig: could not build head collider");
     return Shape(HeadPart,length,scale,0.f);
@@ -449,6 +459,7 @@ bool Add(Dog &d,bool dead) {
     const V3 forward=Forward(d.rig->rest);
     const V3 limbForward=Norm(d.rig->rest[Neck].pos-d.rig->rest[Tail].pos,forward);
     const float scale=std::clamp(Len(points[Pelvis].basis.r[0]),.6f,1.55f);
+    std::array<model_physics::ModelPtr,PartCount> surfaces{};
     const float shoulderWidth=Len(points[FrontRightShoulder].pos-points[FrontLeftShoulder].pos);
     for (int i=0;i<PartCount;++i) {
         const PartDef &spec=parts[i];
@@ -463,7 +474,12 @@ bool Add(Dog &d,bool dead) {
         d.links[i]={basis.T().Apply(bone.pos-centre),boneRotation*basis.T()};
         auto &part=settings->mParts[i];
         const float width=std::clamp(shoulderWidth*.5f-spec.radius*scale,0.f,.035f*scale);
-        part.SetShape(i==HeadPart ? HeadShape(d,now[i],length,scale,forward) : Shape(i,length,scale,width));
+        const auto anatomy=i==HeadPart ? HeadShape(d,now[i],length,scale,forward) : Shape(i,length,scale,width);
+        if (static_cast<size_t>(i)<d.rig->surfaces.size()) surfaces[i]=model_physics::Scale(d.rig->surfaces[i],scale);
+        // The muzzle and jaw use their captured skinned pose for support.
+        // Keep the segment's triangle surface for projectile queries.
+        const bool posedContact=i==HeadPart && !d.headPoints.empty();
+        part.SetShape(surfaces[i] && !posedContact ? surfaces[i]->collider : anatomy);
         part.mPosition=Vec(jolt_world::ToJolt(centre));
         part.mRotation=Rotation(basis);
         part.mObjectLayer=jolt_world::kDynamic;
@@ -480,8 +496,9 @@ bool Add(Dog &d,bool dead) {
             part.mMaxAngularVelocity=12.f;
             part.mEnhancedInternalEdgeRemoval=true;
         }
-        part.mOverrideMassProperties=JPH::EOverrideMassProperties::CalculateInertia;
-        part.mMassPropertiesOverride.mMass=spec.mass;
+        part.mOverrideMassProperties=JPH::EOverrideMassProperties::MassAndInertiaProvided;
+        part.mMassPropertiesOverride=anatomy->GetMassProperties();
+        part.mMassPropertiesOverride.ScaleToMass(spec.mass);
         part.mLinearVelocity=Vec(d.rootVelocity+d.velocity[i]+d.pendingBlast[i]);
         part.mAngularVelocity=Vec(d.spin[i]);
         poses[i]=JPH::Mat44::sRotationTranslation(part.mRotation,part.mPosition);
@@ -496,6 +513,7 @@ bool Add(Dog &d,bool dead) {
     d.body->AddToPhysicsSystem(JPH::EActivation::Activate,false);
     d.pendingBlast={};
     for (int i=0;i<PartCount;++i) {
+        model_physics::Register(d.body->GetBodyID(i),surfaces[i]);
         // The torso supplies enough displacement to support the limbs.
         // Near-neutral average buoyancy let a fall carry the whole dog under.
         const float buoyancy=i<2 ? 1.45f : i<4 ? 1.06f : .91f;
@@ -728,7 +746,10 @@ void OnHit(void *actor, const MmlDogHit &hit) {
         it->second.body || !knockdownAvailable) return;
     auto &dog = it->second;
     const float applied = hit.health_before - hit.health_after;
-    if ((hit.type == 0 || hit.type == 2) && hit.health_after > 0 && applied >= 15.f) dog.knockTime = .35f;
+    if ((hit.type == 0 || hit.type == 2) && hit.health_after > 0 && applied >= 15.f) {
+        dog.knockTime = .35f;
+        dog.groundWait = 0.f;
+    }
     if (hit.type == 0 && hit.has_ray && applied > 0 && dog.shot.remaining <= 0)
         dog.shot = {Vec(hit.origin), Norm(Vec(hit.direction)), applied, .25f};
 }
@@ -791,7 +812,7 @@ void PrepareStep(float dt,const V3 &player) {
             dog.pose=std::move(current);
             dog.captured=true;
             const V3 centre=Centre(dog);
-            if (Len(centre-player)<24.f)
+                if (Len(centre-player)<52.f)
                 jolt_world::AddFocus(centre-V3{4,3,4},centre+V3{4,3,4});
             continue;
         }
@@ -820,7 +841,7 @@ void PrepareStep(float dt,const V3 &player) {
             const bool openWater=jolt_world::WaterAt(centre.x,centre.y,centre.z,&waterHeight,nullptr,nullptr) &&
                 centre.y<waterHeight+2.f;
             if (!openWater && !jolt_world::StaticReady(centre-V3{1,2,1},centre+V3{1,1,1})) {
-                dog.knockTime=std::max(0.f,dog.knockTime-dt);
+                if (dog.knockTime > 0.f && (dog.groundWait += dt) > 2.f) dog.knockTime = 0.f;
                 continue;
             }
             if (restoring) dog.pose=saved->birth;

@@ -195,7 +195,7 @@ const CarBody *Body(void *car) {
         p.part = -1;
         if (old && old->part < 0) continue;
         std::vector<V3> points(body.all.begin() + p.first, body.all.end());
-        if (!old && Unfit(points)) continue;
+        if (!old && (points.size()<3 || (p.wheel && Unfit(points)))) continue;
         p.part = (int)body.parts.size();
         body.parts.push_back(std::move(points));
         body.wheel.push_back(p.wheel);

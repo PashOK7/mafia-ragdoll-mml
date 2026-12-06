@@ -3,6 +3,7 @@
 #include "jolt_world.h"
 #include "headwear.h"
 #include "dropped_items.h"
+#include "model_physics.h"
 #include "jolt_ragdoll.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
@@ -71,9 +72,7 @@ public:
 // Dynamic bodies meet everything; static and kinematic ones only meet dynamic ones (the game moves them).
 bool Meets(JPH::ObjectLayer a, JPH::ObjectLayer b) {
     auto either = [&](JPH::ObjectLayer x) { return a == x || b == x; };
-    // Small dropped items meet scenery, ragdolls, and vehicles. The native throw can start inside
-    // the animated thrower's hand or torso, so exclude the living locomotion proxies.
-    if (either(kLooseItem)) return !either(kLiving);
+    if (either(kLooseItem)) return true;
     if (either(kCarBody)) return a == kDynamic || b == kDynamic || a == kLiving || b == kLiving;
     if (either(kOccupant)) {
         const auto other = a == kOccupant ? b : a;
@@ -264,7 +263,8 @@ private:
         auto owner = g_carOfBody.find(car.GetID().GetIndexAndSequenceNumber());
         if (owner == g_carOfBody.end()) return;
         const JPH::Body &other = carA ? b : a;
-        const bool solidBody = !s.mIsSensor && other.GetObjectLayer() == kDynamic;
+        const bool solidBody = !s.mIsSensor &&
+            (other.GetObjectLayer() == kDynamic || (other.GetObjectLayer() == kLooseItem && other.IsDynamic()));
         if (solidBody) {
             // A rigid segment caught between a tyre and the road can lever the
             // proxy upwards. Keep body displacement and give back less heave and
@@ -304,9 +304,9 @@ private:
         if (pa != g_personOfBody.end() && b.IsDynamic()) { person = &a; body = &b; who = pa->second.who; }
         else if (pb != g_personOfBody.end() && a.IsDynamic()) { person = &b; body = &a; who = pb->second.who; n = -n; }
         else return;
-        // A soft hat uses ordinary solid foot contact. The special corpse
-        // push solver can classify its small moving mass as a blow to the walker.
-        if (!body->GetUserData() && headwear::OwnsBody(body->GetID().GetIndexAndSequenceNumber())) return;
+        const auto reaction = model_physics::ContactWithLiving(body->GetID());
+        if (reaction == model_physics::LivingContact::Solid) return;
+        if (reaction == model_physics::LivingContact::Ignore) { s.mIsSensor = true; return; }
         JPH::RVec3 p = m.mRelativeContactPointsOn2.empty() ? m.mBaseOffset
                        : body == &b ? m.GetWorldSpaceContactPointOn2(0) : m.GetWorldSpaceContactPointOn1(0);
         auto car = g_carOfBody.find(body->GetID().GetIndexAndSequenceNumber());
@@ -579,7 +579,9 @@ JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t *wheels = nul
         JPH::RefConst<JPH::Shape> hull;
         auto cached = previous.find(revision);
         if (revision && cached != previous.end()) hull = cached->second;
-        else {
+        else if (!m.nativeWheels || i >= m.nativeWheels->size() || !(*m.nativeWheels)[i]) {
+            if (const auto model = model_physics::CookRigidSoup(part, .012f)) hull = model->collider;
+        } else {
             JPH::Array<JPH::Vec3> pts;
             pts.reserve(part.size());
             for (const V3 &p : part) pts.push_back(J(p));
@@ -760,20 +762,7 @@ void DropCabin(std::unordered_map<const void *, Kinematic>::iterator it) {
 }
 
 JPH::RefConst<JPH::Shape> TwoSidedMesh(const smoke::Mover &m) {
-    if (!m.hull || !m.hullIsTriangles || m.hull->size() < 3) return nullptr;
-    JPH::TriangleList tris;
-    tris.reserve(m.hull->size() / 3 * 2);
-    for (size_t t = 0; t + 2 < m.hull->size(); t += 3) {
-        JPH::Float3 a((*m.hull)[t].x, (*m.hull)[t].y, (*m.hull)[t].z), b((*m.hull)[t + 1].x, (*m.hull)[t + 1].y, (*m.hull)[t + 1].z),
-            c((*m.hull)[t + 2].x, (*m.hull)[t + 2].y, (*m.hull)[t + 2].z);
-        const auto triangle = static_cast<unsigned>(t / 3);
-        tris.emplace_back(a, b, c, 0, triangle);
-        tris.emplace_back(a, c, b, 0, triangle);   // seen from inside too
-    }
-    JPH::MeshShapeSettings ms(tris);
-    ms.mPerTriangleUserData = true;
-    JPH::ShapeSettings::ShapeResult r = ms.Create();
-    return r.IsValid() ? r.Get() : nullptr;
+    return m.hull && m.hullIsTriangles ? model_physics::CookTwoSidedMesh(*m.hull) : nullptr;
 }
 
 bool AddCabinPanel(JPH::StaticCompoundShapeSettings &cabin, const V3 *triangle, V3 outward) {

@@ -42,6 +42,7 @@ void ForgetCarrier(const void *car);
 float GripDistance(const Ragdoll *r, V3 *contact = nullptr); // physical grip error in metres, or -1 when released
 // Nearest physical segment of this body on the shot ray, in world coordinates.
 int ShotPart(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point);
+bool HasModelSurface(const Ragdoll *r);
 bool CabinBlocksShot(const void *key, const V3 &from, const V3 &point, bool requireCabin = true);
 void Remove(Ragdoll *r);
 bool Has(const Ragdoll *r);

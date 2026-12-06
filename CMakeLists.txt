@@ -66,6 +66,6 @@ target_include_directories(ragdoll_pedestrian_motion PRIVATE ${CMAKE_SOURCE_DIR}
 add_executable(ragdoll_pedestrian_position EXCLUDE_FROM_ALL tests/pedestrian_position.cpp)
 target_include_directories(ragdoll_pedestrian_position PRIVATE ${CMAKE_SOURCE_DIR}/src ${MML_ROOT}/sdk/include/mml/game)
 
-add_executable(ragdoll_world_step EXCLUDE_FROM_ALL tests/world_step.cpp src/scenery.cpp src/jolt_world.cpp)
+add_executable(ragdoll_world_step EXCLUDE_FROM_ALL tests/world_step.cpp src/scenery.cpp src/jolt_world.cpp src/model_physics.cpp)
 target_include_directories(ragdoll_world_step PRIVATE ${CMAKE_SOURCE_DIR}/src ${MML_ROOT}/sdk/include ${MML_ROOT}/sdk/include/mml/game)
 target_link_libraries(ragdoll_world_step PRIVATE Jolt)

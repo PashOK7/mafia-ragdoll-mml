@@ -33,6 +33,14 @@ into the folder containing Game.exe. [Download the latest release](https://githu
 - **Dropped weapons.** A compatible MafiaModLoader lets nearby weapon drops use the same Jolt world as
   the bodies. A weapon can land on a ragdoll and remains a native pickup with its ammunition. The SDK
   lets a controller hold and release the item or collect it into the player's inventory.
+- **Model collision.** Loose weapons, released hats, SDK props and native mission props use one rigid
+  surface built from the model's triangles. The same projectile, blast and contact code serves the
+  enrolled objects. Humans and dogs use articulated surfaces built from the skin and its bone weights.
+  Projectile tests use the model triangles. The model-contact solver uses convex hulls per segment,
+  with an anatomical fallback for segments whose geometry is unavailable. `jolt.modelcontact=0`
+  selects anatomical contact for comparison when a new human body is created. Road vehicle contact
+  proxies also use the rigid surface while native wheel and driving behavior stay in the engine.
+  Rail vehicle proxies use the same service's two-sided mesh mode.
 - **Explosions.** A grenade, a car blowing up or a mission's explosion throws every body within its reach away from
   it, each part by its own distance. Tommy can also ragdoll when the game gives him a heavy blast fall.
 - **Knock-downs.** The game signals a vehicle hit on a mission character or the player. The mod also checks traffic

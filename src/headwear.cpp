@@ -7,13 +7,12 @@
 #include "headwear.h"
 #include "hat_model.h"
 #include "mod.h"
+#include "model_physics.h"
 #include "ragdoll.h"
 #include "jolt_world.h"
 #include "jolt_ragdoll.h"
 #include <Jolt/Jolt.h>
-#include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
-#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
@@ -44,7 +43,6 @@ const char *candidates =
 struct HatModel {
     V3 dimensions{};
     hats::PropMesh mesh;
-    JPH::RefConst<JPH::Shape> hull;
 };
 std::unordered_map<std::string,HatModel> ready;
 bool prepared = false;
@@ -56,10 +54,11 @@ struct MountedHat {
     V3 restLocal, previousPosition;
     JPH::Quat previousRotation;
     float scale, visibleLift=0;
+    float floorLift=0;
     float maxSlideStep=0;
     unsigned slideFrames=0;
     bool seen=true;
-    JPH::RefConst<JPH::Shape> shape;
+    model_physics::ModelPtr collision;
 };
 std::unordered_map<void *,MountedHat> mounted;
 struct FallenHat {
@@ -77,6 +76,7 @@ struct FallenHat {
     unsigned releaseContacts=0;
     V3 flightStart{}, flightAxis{};
     unsigned flightSamples=0;
+    float flightTime=0.f;
     unsigned flightContacts=0;
     std::vector<void *> visuals;
 };
@@ -162,33 +162,24 @@ bool ShapeClear(const JPH::Shape *shape,JPH::QuatArg rotation,V3 position,
     const auto transform=JPH::RMat44::sRotationTranslation(rotation,J(jolt_world::ToJolt(position)))
                              .PreTranslated(shape->GetCenterOfMass());
     JPH::CollideShapeSettings settings;
-    settings.mMaxSeparationDistance=.002f;
-    JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector> hits;
+    settings.mMaxSeparationDistance=0.f;
+    JPH::ClosestHitCollisionCollector<JPH::CollideShapeCollector> hits;
     jolt_world::System()->GetNarrowPhaseQueryNoLock().CollideShape(
         shape,JPH::Vec3::sOne(),transform,settings,JPH::RVec3::sZero(),hits,{},{},filter);
-    return !hits.HadHit();
+    // The thin prisms extend by 2 mm. Surface contact and that skin may be
+    // resolved by the solver at handoff without blocking the mounted slide.
+    return !hits.HadHit() || hits.mHit.mPenetrationDepth<=.002f;
 }
 
-JPH::RefConst<JPH::Shape> Hull(HatModel &model,float scale) {
-    if (!model.hull) {
-        JPH::Array<JPH::Vec3> points;
-        points.reserve(model.mesh.vertices.size());
-        for (V3 vertex:model.mesh.vertices) points.push_back(J(vertex));
-        auto cooked=JPH::ConvexHullShapeSettings(points,.002f).Create();
-        if (!cooked.IsValid()) return {};
-        model.hull=cooked.Get();
-    }
-    if (scale==1.f) return model.hull;
-    auto scaled=model.hull->ScaleShape(JPH::Vec3::sReplicate(scale));
-    return scaled.IsValid() ? scaled.Get() : JPH::RefConst<JPH::Shape>{};
+model_physics::ModelPtr Cook(const HatModel &model,float scale) {
+    model_physics::Surface surface;
+    for (V3 v : model.mesh.vertices) surface.vertices.push_back(v * scale);
+    surface.indices.assign(model.mesh.indices.begin(), model.mesh.indices.end());
+    return model_physics::Cook(surface, model_physics::Kind::Rigid, .002f);
 }
 
 void Remove(const FallenHat &hat) {
-    if (jolt_world::Running()) {
-        auto &bi=jolt_world::Bodies();
-        bi.RemoveBody(hat.body);
-        bi.DestroyBody(hat.body);
-    }
+    model_physics::DestroyRigid(hat.body);
     for (void *frame:hat.visuals) physicsVisuals.erase(frame);
     H->prop_remove(M,hat.prop);
 }
@@ -310,7 +301,7 @@ void Tick(std::span<const MmlPedestrian> pedestrians) {
     retired.clear();
 }
 
-void Sync() {
+void Sync(float dt) {
     if (fallen.empty() || !jolt_world::Running()) return;
     auto &bi=jolt_world::Bodies();
     for (auto &[_,hat]:fallen) {
@@ -322,11 +313,15 @@ void Sync() {
         JPH::Quat q;
         bi.GetPositionAndRotation(hat.body,p,q);
         V3 pos=jolt_world::ToWorld(F(p));
-        if (hat.flightSamples && --hat.flightSamples%4==0) {
-            const V3 travelled=pos-hat.flightStart;
-            const float speed=Dot(F(bi.GetLinearVelocity(hat.body)),hat.flightAxis);
-            Log("headwear flight remaining %u forward %.3f m vertical %.3f m speed %.3f m/s",
-                hat.flightSamples,Dot(travelled,hat.flightAxis),travelled.y,speed);
+        if (hat.flightSamples) {
+            // The first Sync publishes the release pose before the next step.
+            if (hat.flightSamples<32) hat.flightTime+=dt;
+            if (--hat.flightSamples%4==0) {
+                const V3 travelled=pos-hat.flightStart;
+                const float speed=Dot(F(bi.GetLinearVelocity(hat.body)),hat.flightAxis);
+                Log("headwear flight remaining %u forward %.3f m vertical %.3f m speed %.3f m/s time %.3f s",
+                    hat.flightSamples,Dot(travelled,hat.flightAxis),travelled.y,speed,hat.flightTime);
+            }
         }
         if (pos.y<hat.previous.y) {
             // The nearby visual-mesh cache does not contain every native floor.
@@ -360,7 +355,8 @@ void Sync() {
         // only the rendered surface clear of the asphalt's depth plane.
         hat.drawn=pos+V3{0,DrawClearance(hat,pos,q),0};
         const Q rotation{q.GetW(),-q.GetX(),-q.GetY(),-q.GetZ()};
-        H->prop_place(M,hat.prop,&hat.drawn.x,&rotation.w,0);
+        if (H->prop_place(M,hat.prop,&hat.drawn.x,&rotation.w,0))
+            model_physics::SetVisualOffset(hat.body,hat.drawn-pos);
     }
 }
 
@@ -404,104 +400,6 @@ void ApplyAirDrag(float dt) {
         constexpr float dragPerMetre=.32f;
         bi.SetLinearVelocity(hat.body,velocity/(1.f+dragPerMetre*velocity.Length()*dt));
     }
-}
-
-bool Shot(V3 from,V3 axis,float range,V3 *point,uint32_t *body) {
-    if (fallen.empty() || !jolt_world::Running()) return false;
-    auto &bi=jolt_world::Bodies();
-    bool found=false;
-    for (const auto &[_,hat]:fallen) {
-        JPH::RVec3 p;
-        JPH::Quat q;
-        bi.GetPositionAndRotation(hat.body,p,q);
-        V3 delta=hat.drawn-from;
-        const V3 nearest=delta-axis*std::clamp(Dot(delta,axis),0.f,range);
-        const float radius=hat.scale*hat.mesh->radius;
-        if (Dot(nearest,nearest)>radius*radius) continue;
-        const V3 origin=F(q.Conjugated()*J(-delta))*(1.f/hat.scale);
-        const V3 dir=F(q.Conjugated()*J(axis))*(1.f/hat.scale);
-        const auto &mesh=*hat.mesh;
-        for (size_t i=0;i<mesh.indices.size();i+=3) {
-            const V3 a=mesh.vertices[mesh.indices[i]];
-            const V3 e=mesh.vertices[mesh.indices[i+1]]-a,f=mesh.vertices[mesh.indices[i+2]]-a;
-            const V3 perpendicular=Cross(dir,f);
-            const float det=Dot(e,perpendicular);
-            if (std::abs(det)<1e-8f) continue;
-            const V3 offset=origin-a;
-            const float u=Dot(offset,perpendicular)/det;
-            if (u<0 || u>1) continue;
-            const V3 across=Cross(offset,e);
-            const float v=Dot(dir,across)/det;
-            const float distance=Dot(f,across)/det;
-            if (v<0 || u+v>1 || distance<0 || distance>=range) continue;
-            range=distance;
-            *body=hat.body.GetIndexAndSequenceNumber();
-            found=true;
-        }
-    }
-    if (!found) return false;
-    *point=from+axis*range;
-    return true;
-}
-
-void BulletImpulse(uint32_t body,V3 direction,V3 point,float damage) {
-    auto hat=std::find_if(fallen.begin(),fallen.end(),[body](const auto &entry){
-        return entry.second.body.GetIndexAndSequenceNumber()==body;
-    });
-    if (hat==fallen.end()) return;
-    auto &bi=jolt_world::Bodies();
-    auto id=hat->second.body;
-    JPH::RVec3 p;
-    JPH::Quat q;
-    bi.GetPositionAndRotation(id,p,q);
-    const V3 centre=jolt_world::ToWorld(F(p));
-    constexpr float response=2.f;
-    const float strength=std::min(.12f,damage*.002f)*response;
-    V3 impulse=direction*strength;
-    float reboundSpeed=0.f;
-    const float below=Support(hat->second,q,{0,1,0});
-    const V3 end=centre-V3{0,below+.035f,0};
-    MmlHit ground{};
-    V3 supportNormal{};
-    if (StaticFloor(centre,end,ground)) {
-        supportNormal={ground.normal[0],ground.normal[1],ground.normal[2]};
-    } else {
-        // A hat can rest on the Jolt surface of a corpse or vehicle.
-        const JPH::RRayCast ray{p,J(end-centre)};
-        JPH::RayCastResult hit;
-        JPH::IgnoreSingleBodyFilter self(id);
-        if (jolt_world::System()->GetNarrowPhaseQueryNoLock().CastRay(ray,hit,{},{},self) &&
-            hit.mFraction>.001f) {
-            supportNormal=F(bi.GetTransformedShape(hit.mBodyID).GetWorldSpaceSurfaceNormal(
-                hit.mSubShapeID2,ray.GetPointOnRay(hit.mFraction)));
-        }
-    }
-    const bool supported=supportNormal.y>.5f;
-    if (supported) {
-        const V3 n=supportNormal;
-        const float compression=std::max(0.f,-Dot(direction,n));
-        const V3 offset=point-centre;
-        const V3 radial=offset-n*Dot(offset,n);
-        const V3 tangent=direction-n*Dot(direction,n);
-        V3 slide=tangent+Norm(-radial,{})*(.85f*compression);
-        impulse=slide*(strength/std::max(1.f,Len(slide)));
-        bi.AddImpulse(id,J(impulse),J(jolt_world::ToJolt(point)));
-
-        // A compressed hat springs off the floor. Set the outgoing normal
-        // speed rather than adding it to the previous hit's rebound.
-        const auto normal=J(n);
-        const auto velocity=bi.GetLinearVelocity(id);
-        const float outgoing=velocity.Dot(normal);
-        reboundSpeed=std::min(1.5f,damage*.045f)*compression*response;
-        const V3 side=Norm(slide,{});
-        const float sideSpeed=std::min(.9f,damage*.026f)*std::min(1.f,Len(slide))*response;
-        const float sideGain=std::max(0.f,sideSpeed-velocity.Dot(J(side)));
-        bi.SetLinearVelocity(id,velocity+normal*std::max(0.f,reboundSpeed-outgoing)+J(side*sideGain));
-    } else {
-        bi.AddImpulse(id,J(impulse),J(jolt_world::ToJolt(point)));
-    }
-    Log("headwear bullet impulse %.3f Ns at %.3f %.3f %.3f support %d rebound %.3f m/s",
-        Len(impulse),point.x,point.y,point.z,supported,reboundSpeed);
 }
 
 void BodyContact(uint32_t propBody) {
@@ -595,20 +493,11 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     void *prop=H->prop_create(M,(name+"_lined").c_str(),nullptr,&position.x,&rotation.w,mount.scale);
     if (!prop) return false;
     H->prop_disable_shadow_receivers(M, prop);
-    JPH::BodyCreationSettings settings(mount.shape,J(jolt_world::ToJolt(position)),q,
-                                       JPH::EMotionType::Dynamic,jolt_world::kDynamic);
-    settings.mOverrideMassProperties=JPH::EOverrideMassProperties::CalculateInertia;
-    settings.mMassPropertiesOverride.mMass=hatMass;
-    // The same velocity at the visible origin, expressed at the hull's centre of mass.
-    settings.mLinearVelocity=J(velocity)+J(spin).Cross(q*mount.shape->GetCenterOfMass());
-    settings.mAngularVelocity=J(spin);
-    settings.mMotionQuality=JPH::EMotionQuality::LinearCast;
-    settings.mFriction=.78f;
-    settings.mRestitution=.05f;
-    settings.mAngularDamping=1.5f;
-    settings.mLinearDamping=.55f;
     auto &bi=jolt_world::Bodies();
-    auto id=bi.CreateAndAddBody(settings,JPH::EActivation::Activate);
+    auto id=model_physics::CreateRigid(mount.collision, {.position=position, .rotation=q, .velocity=velocity, .spin=spin,
+        .mass=hatMass, .friction=.78f, .restitution=.05f, .linearDamping=.55f, .angularDamping=1.5f,
+        .layer=jolt_world::kDynamic, .response={.004f,.24f,.09f,3.f,.052f,1.8f,"headwear",
+            model_physics::Projectiles | model_physics::Blasts | model_physics::SolidLivingContact}});
     if (id.IsInvalid()) {
         H->prop_remove(M,prop);
         return false;
@@ -635,7 +524,7 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     const float velocityGap=Len(F(bi.GetPointVelocity(id,J(jolt_world::ToJolt(position))))-velocity);
     const auto neckWorld=mod::WorldFrame(mount.neck);
     const V3 seated=Translation(neckWorld.data())+M3::Raw(neckWorld.data()).Apply(mount.restLocal);
-    const float actualLift=Len(position-seated);
+    const float actualLift=Len(position-seated-V3{0,mount.floorLift,0});
     if (IsMountJoint(frame)) {
         // Skinning normalizes the joint matrix's rotation and requires nonzero
         // scale. Park the collapsed faces inside the closed scalp.
@@ -688,31 +577,38 @@ void Advance(Ragdoll &body,float dt) {
     V3 position=Translation(world);
     const Q rotation=QuatOf(M3::FromWorld(world));
     const auto q=JoltRotation(rotation);
-    if (hat.visibleLift==0 && fit.lift==0) {
+    if (hat.visibleLift==0 && fit.lift==0 && hat.floorLift==0) {
         hat.previousPosition=position;
         hat.previousRotation=q;
         return;
     }
-    if (!hat.shape) {
-        hat.shape=Hull(*hat.model,hat.scale);
-        if (!hat.shape) return;
+    if (!hat.collision) {
+        hat.collision=Cook(*hat.model,hat.scale);
+        if (!hat.collision) return;
     }
     const uint32_t ownerGroup=jolt_ragdoll::CollisionGroupOf(&body);
-    const V3 offset=up*(fit.lift-hat.visibleLift);
+    WearerFilter others(ownerGroup,false);
+    const auto neckWorld=mod::WorldFrame(hat.neck);
+    if (!neckWorld) return;
+    const auto neckBasis=M3::Raw(neckWorld.data());
+    const V3 sliding=up*fit.lift;
+    const V3 seated=Translation(neckWorld.data())+neckBasis.Apply(hat.restLocal);
+    const float floor=model_physics::NativeFloorLift(*hat.collision,q,seated+sliding,.35f);
+    const float floorStep=std::min(2.5f*dt,.035f);
+    const float baseFloor=hat.floorLift;
+    const float nextFloor=std::clamp(floor,baseFloor-floorStep,baseFloor+floorStep);
+    const V3 offset=up*(fit.lift-hat.visibleLift)+V3{0,nextFloor-baseFloor,0};
     if (Len(offset)>.00001f) {
-        WearerFilter others(ownerGroup,false);
-        const auto neckWorld=mod::WorldFrame(hat.neck);
-        if (!neckWorld) return;
-        const auto neckBasis=M3::Raw(neckWorld.data());
-        const V3 local=hat.restLocal+neckBasis.Inverse().Apply(up*fit.lift);
-        const V3 target=Translation(neckWorld.data())+neckBasis.Apply(local);
+        const V3 local=hat.restLocal+neckBasis.Inverse().Apply(sliding+V3{0,nextFloor,0});
+        const V3 goal=seated+sliding+V3{0,std::max(floor,nextFloor),0};
         // Move the mounted mesh first. An obstacle clamps opening at the last
-        // accepted displacement. The hull and the visual will use this pose.
-        if (fit.lift>hat.visibleLift && !ShapeClear(hat.shape,q,target,others)) {
+        // accepted displacement. The released body uses this same surface and pose.
+        if (fit.lift>hat.visibleLift && !ShapeClear(hat.collision->collider,q,goal,others)) {
             fit.lift=hat.visibleLift;
             fit.liftRate=0;
         } else if (H->bone_set(M,frame,nullptr,&local.x)) {
             hat.visibleLift=fit.lift;
+            hat.floorLift=nextFloor;
             if (!H->frame_world(M,frame,world)) return;
             const V3 updatedPosition=Translation(world);
             if (hat.visibleLift>0) {
@@ -725,13 +621,17 @@ void Advance(Ragdoll &body,float dt) {
             position=updatedPosition;
         }
     }
-    const V3 velocity=(position-hat.previousPosition)*(1.f/dt);
+    V3 velocity=(position-hat.previousPosition-V3{0,hat.floorLift-baseFloor,0})*(1.f/dt);
+    if (hat.floorLift>0) velocity.y=std::max(0.f,velocity.y);
     const auto rotationDelta=(q*hat.previousRotation.Conjugated()).Normalized();
     hat.previousPosition=position;
     hat.previousRotation=q;
     // A pose reset must not become a launch impulse.
-    if (dt>.15f || Len(velocity)>80.f || hat.slideFrames<2 || hat.visibleLift<fit.depth) return;
-    if (!ShapeClear(hat.shape,q,position)) return;
+    if (dt>.15f || Len(velocity)>80.f || hat.slideFrames<2 || !fit.cleared(hat.visibleLift) ||
+        floor>hat.floorLift+.004f) return;
+    // The pair is suppressed until the released surface clears the wearer.
+    // Other geometry must already be clear at the handoff.
+    if (!ShapeClear(hat.collision->collider,q,position,others)) return;
     const V3 spin=F(rotationDelta.GetAngularVelocity(dt));
     if (Release(body,frame,hat,position,rotation,q,velocity,spin,up,ownerGroup)) {
         mounted.erase(it);

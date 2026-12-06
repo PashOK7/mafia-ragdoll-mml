@@ -1261,3 +1261,45 @@ The isolated runtime passed 17 checks per build with dxwrapper and 17 more in 1.
 Direct3D 8. The fixture recorded a contact with a simulated ragdoll, verified ordinary Action
 pickup and checked grab, release, client reload, save restoration and exact ammunition through
 the SDK client. The mod retains its previous behavior on a loader without the dropped-item service.
+
+## 2026-12-06 — Rigid and skeletal model surfaces
+
+Rigid props, drops and hats share the triangle-prism contact cook, the triangle ray query and
+the configured reaction to bullets, blasts and animated contact. A render offset can be applied
+to the ray surface while its impulse is delivered at the corresponding point on the solver body.
+Humans use skin-weighted surfaces that follow the simulated parts. Convex contact hulls are
+distinct from the triangle surfaces used for projectile hits. Anatomy still supplies inertia
+and the fallback shapes when model geometry is unavailable. The headwear attachment's triangles
+are excluded from the wearer's skeletal surface and the released hat registers its own surface.
+
+`ragdoll_world_step` now links the model cook and checks contact and projectile clearance through
+a model opening. It also checks the linear and angular reactions to a projectile on a face.
+Native transport, mission physical actors and quadrupeds still have their existing physics paths.
+
+The candidate passed 23 live drop and prop checks in each build. Five headwear models detached
+in the basic fall cases. Direct shooting, walking contact and the truck test also passed. The
+shotgun carry fixture still failed on Civil17 in both builds. The candidate was kept in the labs.
+See `../MafiaModLoader/build/model-physics-20261206/` for the live receipts and baseline comparison.
+
+## 2026-12-06 — Mission props, transport, quadrupeds and release clearance
+
+Use the extended provider for script-owned native physical objects. The host preserves actor
+identity, transfers native impulses and keeps linear and angular velocity current for saves and
+backend handoff. Native props, SDK props, drops and hats use the rigid triangle cooker. Road
+vehicle proxies use the same surface cook with native wheel contact, and rail proxies use its
+two-sided mesh mode. Canine parts share the human skeletal cook with their own bone binding and
+inertia. Pending nonlethal hits maintain their ground request until the handoff is possible.
+
+The hat band allows progressive lateral opening. A shared mesh-footprint query keeps the
+handoff above native terrain and omits the positional correction from the released velocity.
+The fixture now uses the simulation time and the measured launch velocity, and selects a real
+pedestrian route for the moving wearer. The 1.2 suite completed and the final two 1.0 shooting
+cases passed on a focused repeat. Each build passed the 27 weapon and prop checks. The paired
+host and mod were installed and matched their live SHA-256 values in Mafia10Fixes PID 14780.
+
+The canine skin now supplies a posed head contact hull with solver-slop padding through
+the common skeletal cook. The final DLL passed both Clark's Motel replays, including settling
+after a shot and after a vehicle collision. The unchanged transport path passed both driver and
+passenger fixtures, including shots blocked by the carriage floor. The final weapon and native
+prop suite passed 28 checks per build. The final installed ragdoll hash starts `1E8D109B` and
+was verified in the owner's PID 2356 on system Direct3D 8.

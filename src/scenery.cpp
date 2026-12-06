@@ -21,6 +21,7 @@
 #include "mod.h"
 #include "headwear.h"
 #include "dropped_items.h"
+#include "model_physics.h"
 
 using namespace mod;
 
@@ -227,7 +228,8 @@ void Tick(std::span<void *const> railwayCabins) {
     if (n) n = H->scene_pieces(M, g_raw.data(), n);
     g_raw.resize(std::max(n, 0));
     std::erase_if(g_raw, [railwayCabins](const MmlMeshPiece &p) {
-        if (headwear::OwnsVisual(p.visual) || dropped_items::OwnsVisual(p.visual)) return true;
+        if (headwear::OwnsVisual(p.visual) || dropped_items::OwnsVisual(p.visual) ||
+            model_physics::OwnsPropVisual(p.visual)) return true;
         if (railwayCabins.empty()) return false;
         // A trailing carriage has its own root in the scene. Its visuals
         // can still be in the stationary cache when the cabin moves away.

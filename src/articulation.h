@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
 #include "jolt_world.h"
+#include "model_physics.h"
 
 namespace articulation {
 inline JPH::Vec3 Vector(V3 v) { return {v.x,v.y,v.z}; }
@@ -60,7 +61,11 @@ inline int ShotPart(const JPH::Ragdoll &rig,V3 from,V3 delta,V3 *point) {
     hit.mFraction=1.f;
     int part=-1;
     for (int i=0;i<(int)rig.GetBodyCount();++i) {
-        if (bodies.GetTransformedShape(rig.GetBodyID(i)).CastRay(ray,hit)) part=i;
+        const auto id=rig.GetBodyID(i);
+        const bool intersects=model_physics::HasSurface(id)
+            ? model_physics::TracePart(id,from,delta,&hit.mFraction)
+            : bodies.GetTransformedShape(id).CastRay(ray,hit);
+        if (intersects) part=i;
     }
     if (part>=0) *point=from+delta*hit.mFraction;
     return part;

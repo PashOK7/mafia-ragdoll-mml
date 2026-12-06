@@ -2,8 +2,11 @@
 #include "mod.h"
 #include "scenery.h"
 #include "headwear.h"
+#include "dropped_items.h"
+#include "jolt_ragdoll.h"
 #include "jolt_world.h"
 #include "joint_resistance.h"
+#include "model_physics.h"
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -27,6 +30,48 @@ bool OwnsVisual(void *) { return false; }
 bool ReleasingFrom(uint32_t,uint32_t) { return false; }
 void BodyContact(uint32_t) {}
 void FlightContact(uint32_t,const JPH::BodyID &,unsigned,V3,V3,float) {}
+}
+namespace dropped_items {
+bool OwnsVisual(void *) { return false; }
+void Contact(uint32_t) {}
+}
+namespace jolt_ragdoll {
+bool OwnsBody(uint32_t) { return false; }
+}
+
+static bool ModelSurfaceTest() {
+    using namespace JPH;
+    using namespace model_physics;
+    const Surface rails{{{-1,0,-.5f},{-.4f,0,-.5f},{-.4f,0,.5f},{-1,0,.5f},
+                         {.4f,0,-.5f},{1,0,-.5f},{1,0,.5f},{.4f,0,.5f}},
+                        {0,2,1,0,3,2,4,6,5,4,7,6}};
+    const auto model = Cook(rails, Kind::Rigid);
+    const auto body = CreateRigid(model, {.position={14,10,14}, .rotation=Quat::sIdentity(),
+                                          .layer=jolt_world::kDynamic});
+    if (body.IsInvalid()) return false;
+    Hit hit;
+    const bool clear = !model_physics::Trace({14,11,14}, {0,-1,0}, 2, &hit);
+    const bool strike = model_physics::Trace({13.3f,11,14}, {0,-1,0}, 2, &hit) && hit.body == body &&
+                        std::abs(hit.distance-1.f)<.001f && Shot(body,{0,-1,0},{13.3f,10,14},25.f);
+    auto &physics = jolt_world::Bodies();
+    const bool reacted = Shots(body) == 1 && physics.GetLinearVelocity(body).GetY() < -.1f &&
+                         std::abs(physics.GetAngularVelocity(body).GetZ()) > .1f;
+    physics.SetMotionType(body, EMotionType::Static, EActivation::DontActivate);
+    auto sphere = [&](float x) {
+        BodyCreationSettings projectile(new SphereShape(.1f), RVec3(x,11,14), Quat::sIdentity(),
+                                       EMotionType::Dynamic, jolt_world::kDynamic);
+        return physics.CreateAndAddBody(projectile,EActivation::Activate);
+    };
+    const auto gap = sphere(14.f), supported = sphere(13.3f);
+    for (int i=0;i<80;++i) jolt_world::Step(1.f/120.f,{},nullptr);
+    const bool contact = physics.GetPosition(gap).GetY() < 9.5f &&
+                         std::abs(physics.GetPosition(supported).GetY()-10.1f) < .03f;
+    for (auto id : {gap,supported}) {
+        physics.RemoveBody(id);
+        physics.DestroyBody(id);
+    }
+    DestroyRigid(body);
+    return clear && strike && reacted && contact;
 }
 
 // A supported torso with a freely hanging 6 kg head. Give the head one
@@ -198,7 +243,7 @@ static bool GroundedBodyCarTest() {
     return lift > 0 && lift < .18f && turn > 0 && turn < .32f && travel > .4f;
 }
 
-int main() {
+int main(int, char **) {
     static MmlMeshPiece input[2]{};
     static MmlShape slabs[3]{};
     const float pos[] = {0,0,0, 0,0,1, 1,0,0};
@@ -240,6 +285,10 @@ int main() {
     }
     std::string error;
     if (!jolt_world::Start(nullptr, {}, &error)) { std::puts(error.c_str()); return 1; }
+    if (!ModelSurfaceTest()) {
+        std::puts("FAIL: physical model must preserve its opening and receive off-centre shot impulses");
+        return 1;
+    }
     if (!CabinPanelTest(false) || !CabinPanelTest(true) ||
         !CabinPanelTest(false, true) || !CabinPanelTest(true, true)) {
         std::puts("FAIL: cabin panel must return an overlapping limb inward and keep the gap open");

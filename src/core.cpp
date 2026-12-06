@@ -20,6 +20,7 @@
 #include "core.h"
 #include "headwear.h"
 #include "dropped_items.h"
+#include "model_physics.h"
 #include "dogs.h"
 #include <windows.h>
 #include <intrin.h>
@@ -875,6 +876,11 @@ void GiveShapes() {
             r->shapeAtRest = false;
             continue;
         }
+        if (jolt_ragdoll::HasModelSurface(r.get())) {
+            if (!r->shapeAtRest)
+                r->shapeAtRest = H->bullet_shape(M, r->actor, nullptr, MML_BULLET_EXTERNAL_SHAPE) != 0;
+            continue;
+        }
         // the loader keeps the capsules until they are given again: a body asleep gives them once
         if (r->sleeping && r->shapeAtRest) continue;
         r->BulletCapsules(caps);
@@ -1350,7 +1356,7 @@ void ApplyTransportShot(const MmlTransportShot &shot) {
     ++g_corpseHits;
 }
 
-enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, LooseHat };
+enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, PhysicalModel, CorpseBody };
 
 
 int ProjectileExclusions(void **objects, int capacity, void *) {
@@ -1362,6 +1368,16 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
     if (!g_cfg.enabled || !g_cfg.bullets) return 0;
     const V3 from = FromApi(segment->from), axis = FromApi(segment->direction), origin = FromApi(segment->origin);
     float limit = segment->limit;
+    for (const auto &body : g_ragdolls) {
+        if (!jolt_ragdoll::HasModelSurface(body.get()) || !IsDead(body->actor)) continue;
+        const auto offset = body->Center() - from;
+        if (Len(offset - axis * std::clamp(Dot(offset, axis), 0.f, limit)) > 2.f) continue;
+        V3 point;
+        const int part = jolt_ragdoll::ShotPart(body.get(), from, axis * limit, &point);
+        if (part < 0) continue;
+        limit = Len(point - from);
+        *hit = {limit, CorpseBody, reinterpret_cast<uintptr_t>(body->actor), part};
+    }
     for (auto &o : g_occupants) {
         if (!o.rail && !o.wreckModel) continue;
         const V3 hip = o.body->BodyPos(Ragdoll::B_PELVIS);
@@ -1387,21 +1403,26 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
         limit = Len(dogHit.point - from);
         *hit = {limit, DogBody, reinterpret_cast<uintptr_t>(dogHit.actor), dogHit.part};
     }
-    V3 hatPoint{};
-    uint32_t hatBody = 0;
-    if (headwear::Shot(from, axis, limit, &hatPoint, &hatBody) && !humanInFront(hatPoint))
-        *hit = {Len(hatPoint - from), LooseHat, hatBody, 0};
+    model_physics::Hit physical;
+    if (model_physics::Trace(from, axis, limit, &physical) && !humanInFront(from + axis * physical.distance))
+        *hit = {physical.distance, PhysicalModel, physical.body.GetIndexAndSequenceNumber(), 0};
     return hit->kind != 0;
 }
 
 int ImpactProjectile(const MmlProjectileSegment *segment, const MmlProjectileHit *hit, void *) {
     const V3 axis = FromApi(segment->direction), point = FromApi(segment->from) + axis * hit->distance;
-    if (hit->kind == LooseHat) {
-        headwear::BulletImpulse(static_cast<uint32_t>(hit->object), axis, point, segment->damage);
-        return 1;
-    }
+    if (hit->kind == PhysicalModel)
+        return model_physics::Shot(JPH::BodyID(static_cast<uint32_t>(hit->object)), axis, point, segment->damage);
     if (hit->kind == DogBody) {
         dogs::HitBody({reinterpret_cast<void *>(hit->object), hit->part, point}, axis, segment->damage, segment->shooter);
+        return 1;
+    }
+    if (hit->kind == CorpseBody) {
+        Ragdoll *body = Find(reinterpret_cast<void *>(hit->object));
+        if (!body) return 0;
+        const float dv = Kick(body, axis, point, segment->damage, hit->part, g_cfg.shot);
+        g_lastBullet = {body->actor, point, hit->part, hit->part, dv, g_tick};
+        ++g_corpseHits;
         return 1;
     }
     const auto match = std::find_if(g_occupants.begin(), g_occupants.end(),
@@ -2052,6 +2073,7 @@ void JoltStep(const std::vector<Ragdoll *> &jolt, float dt) {
     }
     headwear::ApplyAirDrag(dt);
     if (pl) dropped_items::Prepare(pp, dt);
+    model_physics::PrepareProps();
     jolt_ragdoll::Step(jolt, dt, movers, pl ? &pp : nullptr);
     for (const auto &body : g_ragdolls) ReconcileNativeSeat(*body, movers, dt);
     SampleRailway(dt);
@@ -2405,6 +2427,7 @@ void TickBody(float dt) {
         g_occupants.clear();
         headwear::Reset();
         dropped_items::Reset();
+        model_physics::ResetProps(g_cfg.enabled);
         dogs::Clear();
         LOG("jolt world faulted: its ragdolls dropped, the world made anew on the next tick");
         jolt_ragdoll::Clear();
@@ -2415,8 +2438,9 @@ void TickBody(float dt) {
         }
     }
     if (joltOk) {
-        headwear::Sync();
+        headwear::Sync(dt);
         dropped_items::Sync();
+        model_physics::SyncProps();
         SamplePull(dt);
         auto entry = [&] { ContinueCarEntry(dt); };
         if (!Guarded(entry)) g_doorPull = {};
@@ -3051,7 +3075,7 @@ void OnExplosion(const MmlExplosion &x) {
     if (g_cfg.blast <= 0) return;
     float reach = std::max(x.radius, 1.0f) * 1.5f;
     float speed = std::min(12.0f * std::sqrt(std::max(x.damage, 0.0f) / 400.0f), 25.0f) * g_cfg.blast;
-    unsigned thrown = dogs::Blast(c,reach,speed,.35f);
+    unsigned thrown = dogs::Blast(c,reach,speed,.35f) + model_physics::Blast(c,reach,speed,.35f);
     auto apply = [&](Ragdoll &body) {
         // Its own car carries the seated body through the blast via the cabin.
         // Free-field pressure here would launch limbs into the replacement shell.
@@ -3219,6 +3243,7 @@ void OnWorldReset(const char *reason) {
     g_interruptedEntry = {};
     headwear::Reset();
     dropped_items::Reset();
+    model_physics::ResetProps(g_cfg.enabled);
     dogs::Clear();
     g_lastAttached = {};
     g_pullArms = {};
@@ -3264,6 +3289,7 @@ void Settings() {
     Config d;
     const bool wasEnabled = g_cfg.enabled;
     g_cfg.enabled = flag("enabled", d.enabled);
+    if (!wasEnabled && g_cfg.enabled) model_physics::InstallProps();
     if (wasEnabled && !g_cfg.enabled) {
         auto restore = [] { RestorePullArms(); };
         Guarded(restore);
@@ -3329,6 +3355,7 @@ bool Start() {
     jolt_ragdoll::Init(mod::Log);
     knock::Init(mod::Log);
     Settings();
+    if (g_cfg.enabled) model_physics::InstallProps();
     const MmlProjectileProvider projectiles{sizeof projectiles, QueryProjectile, ImpactProjectile, ProjectileExclusions};
     if (!H->projectile_trace(M, &projectiles, nullptr)) return false;
     if (!PedestrianMotion(true)) LOG("ragdoll: pedestrian motion SDK unavailable");
@@ -3342,6 +3369,7 @@ bool Start() {
 void Stop() {
     headwear::Reset();
     dropped_items::Reset();
+    model_physics::ResetProps(false);
     dogs::Clear();
     auto restore = [] { RestorePullArms(); };
     Guarded(restore);
@@ -3392,11 +3420,12 @@ std::string State() {
         for (int b = 0; b < Ragdoll::BodyCount(); b++) fastest = std::max(fastest, Len(r->BodyVel(b)));
         V3 ch = r->BodyPos(Ragdoll::B_CHEST), hd = r->BodyPos(Ragdoll::B_HEAD);
         list += Fmt("%s{\"actor\":\"0x%08X\",\"body_serial\":%u,\"pedestrian\":%s,\"knockdown\":%s,\"puppet\":%s,\"sleeping\":%s,\"vehicle_impact\":%s,\"age\":%.2f,"
-                    "\"pelvis\":[%.3f,%.3f,%.3f],\"chest\":[%.3f,%.3f,%.3f],\"head\":[%.3f,%.3f,%.3f],\"fastest_part\":%.4f,\"quiet_s\":%.3f,\"grip_distance\":%.4f}",
+                    "\"pelvis\":[%.3f,%.3f,%.3f],\"chest\":[%.3f,%.3f,%.3f],\"head\":[%.3f,%.3f,%.3f],\"fastest_part\":%.4f,\"quiet_s\":%.3f,\"grip_distance\":%.4f,\"model_geometry\":%s}",
                     list.empty() ? "" : ",", (unsigned)(uintptr_t)r->actor, r->serial, r->pedestrian ? "true" : "false",
                     r->knockdown ? "true" : "false",
                     r->puppet ? "true" : "false", r->sleeping ? "true" : "false", r->vehicleImpact ? "true" : "false", r->age, p.x, p.y, p.z, ch.x, ch.y, ch.z,
-                    hd.x, hd.y, hd.z, fastest, r->sleepTimer, jolt_ragdoll::GripDistance(r.get()));
+                    hd.x, hd.y, hd.z, fastest, r->sleepTimer, jolt_ragdoll::GripDistance(r.get()),
+                    jolt_ragdoll::HasModelSurface(r.get()) ? "true" : "false");
     }
     std::string occupants;
     for (auto &o : g_occupants) {

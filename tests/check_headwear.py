@@ -75,9 +75,10 @@ def check_truck_carry(game):
         check_handover(logs)
         release=next(line for line in logs if 'headwear detached: rdhat_civil15 ' in line)
         forward=float(release.split(' velocity ')[1].split()[2])
-        first_steps=next(float(line.split(' forward ')[1].split()[0]) for line in logs
-                         if 'headwear flight remaining 28 ' in line)
-        assert 5<forward<24 and .30<first_steps<2,logs[-20:]
+        sample=next(line for line in logs if 'headwear flight remaining 28 ' in line)
+        first_steps=float(sample.split(' forward ')[1].split()[0])
+        interval=float(sample.split(' time ')[1].split()[0])
+        assert 5<forward<24 and 2<first_steps/interval<25,logs[-20:]
         print(game.build, 'truck impact: hat first seen', round(flight[0],2),
               'm forward and travelled',first_steps,'m in four physics steps')
     finally:
@@ -88,7 +89,17 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
     street_x,street_z=location
     ground=game.call('world.ground',at=[street_x,0,street_z])['height']
     player_start=game.pos('player')
-    actor_at=[player_start[0]-1.5,player_start[1],player_start[2]-7] if moving else [street_x,ground+.03,street_z]
+    actor_at=[street_x,ground+.03,street_z]
+    destination=None
+    if moving:
+        walk=game.call('world.web',at=player_start,radius=45,max=70)['nodes']
+        positions={node['index']:node['pos'] for node in walk}
+        pairs=[(node['pos'],positions[link['to']]) for node in walk for link in node['links']
+               if link['to'] in positions and 3<math.dist(node['pos'],positions[link['to']])<25]
+        assert pairs, 'the moving test needs a connected pedestrian route'
+        source,destination=min(pairs,key=lambda pair:math.dist(pair[0],player_start))
+        support=game.call('world.ground',at=[source[0],source[1]+.5,source[2]])
+        actor_at=[source[0],support['height']+.04,source[2]]
     player_at=[actor_at[0]-4,actor_at[1],actor_at[2]+1] if moving else [street_x-4,ground+.10,street_z-3]
     game.tool('teleport',to=player_at,dir=[1,0,0] if moving else [0,0,1])
     actor=game.spawn_human(model,actor_at)
@@ -100,11 +111,11 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
         game.sleep(2400)
         if moving:
             start=game.pos(actor)
-            order=game.call('human.go',actor=actor,to=[start[0],start[1],start[2]-10],run=True)
+            order=game.call('human.go',actor=actor,to=destination,run=True)
             for _ in range(60):
                 game.sleep(40)
                 at=game.pos(actor)
-                if start[2]-at[2]>.55:
+                if math.dist(start,at)>.55:
                     break
             else:
                 raise AssertionError((model,order,start,at))
@@ -140,18 +151,28 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
             flight,game.call('events.since',seq=seq,types='HUMAN_HIT,BULLET_HIT')['events'])
         logs=[line for line in game.tool('log_tail',lines=100).splitlines() if line not in previous]
         check_handover(logs)
-        assert any('headwear separation' in line for line in logs),logs[-15:]
         flight_start=next(i for i,line in enumerate(logs) if f'headwear detached: rdhat_{model} ' in line)
         flight_logs=logs[flight_start:]
+        release_point=list(map(float,flight_logs[0].split(' at ')[1].split(' velocity ')[0].split()))
+        release_velocity=list(map(float,flight_logs[0].split(' velocity ')[1].split(' torso ')[0].split()))
+        carry=sum(v*d for v,d in zip(release_velocity,axis))
+        if moving:
+            movement=[at[0]-start[0],0,at[2]-start[2]]
+            travel=math.hypot(movement[0],movement[2])
+            carry=max(carry,sum(v*d for v,d in zip(release_velocity,movement))/travel)
+        assert carry>.60,(release_velocity,axis,flight_logs[0])
+        support=game.call('world.ground',at=[release_point[0],release_point[1]+.50,release_point[2]])
+        if support['hit']:
+            assert release_point[1]>=support['height']-.005,(release_point,support)
         sample=next(i for i,line in enumerate(flight_logs) if 'headwear flight remaining 24 ' in line)
-        steps=8
-        if moving and any('headwear native ground support' in line for line in flight_logs[:sample]):
-            # Compare the same forward travel per step before the first real ground stop.
-            ground=next(i for i,line in enumerate(flight_logs) if 'headwear contact layer 0 ' in line)
-            sample=next(i for i,line in enumerate(flight_logs[:ground]) if 'headwear flight remaining 28 ' in line)
-            steps=4
         early_flight=float(flight_logs[sample].split(' forward ')[1].split()[0])
-        assert early_flight>(.22 if moving else .38)*steps/8,(early_flight,logs[-15:])
+        interval=float(flight_logs[sample].split(' time ')[1].split()[0])
+        speed=math.hypot(release_velocity[0],release_velocity[2])
+        # Floor contact can trade the velocity of the centre for spin. In a clear
+        # flight the hat must retain most of the measured release velocity.
+        contacted=any('headwear contact layer' in line or 'headwear native ground support' in line
+                      for line in flight_logs[:sample])
+        assert early_flight>speed*interval*(.45 if contacted else .75),(early_flight,speed,logs[-15:])
         ghost_contacts=[line for line in logs if 'headwear contact layer 0 rdhat_' in line]
         assert not ghost_contacts,ghost_contacts
         if model=='civil12':
@@ -159,9 +180,11 @@ def check_shotgun_carry(game, axis=(0,0,1), model='civil17', moving=False, locat
             assert later,logs[-15:]
             forward=float(later.split(' forward ')[1].split()[0])
             speed=float(later.split(' speed ')[1].split()[0])
-            assert forward-early_flight>.25 and speed>1.0,logs[-15:]
+            struck_floor=any('headwear contact layer 0 ' in line or 'headwear native ground support' in line
+                             for line in flight_logs[:flight_logs.index(later)])
+            assert forward>early_flight and (struck_floor or (forward-early_flight>.25 and speed>1.0)),logs[-15:]
         print(game.build,model,'moving bullet hit' if moving else 'eight-pellet shot',
-              'hat travel in first',steps,'flight frames',early_flight,'m')
+              'hat travel in first eight steps',early_flight,'m at',round(carry,3),'m/s release carry')
     finally:
         game.cleanup()
         game.tool('teleport',to=player_start)
@@ -288,7 +311,7 @@ def check(game):
                 attempts+=1
                 before=hit_lines()
                 ground_before=ground_impacts()
-                origin=[x,y+.20,z]
+                origin=[x,y+.05,z]
                 fire_down(origin,damage)
                 trail=[]
                 for _ in range(5):

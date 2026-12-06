@@ -5,6 +5,8 @@
 #include "anatomy.h"
 #include "joint_resistance.h"
 #include "articulation.h"
+#include "model_physics.h"
+#include "mod.h"
 #include "vehicles.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -62,7 +64,7 @@ constexpr float kDeg = 0.0174533f;
 // ---- live tuning (`jolt set`, the effects panel's "Ragdolls" tab)
 enum Tune { kFriction, kAngDamping, kLinDamping, kJointFriction, kDeathStrength, kDeathFade, kFollowAnim,
             kKnockStrength, kKnockFade, kMuscleHz, kVelocitySteps, kPositionSteps, kCcd, kBuoyancy, kWaterDrag, kPushForce,
-            kPushMass, kTunes };
+            kPushMass, kModelContact, kTunes };
 using Tunable = tunables::Row<Tune>;
 Tunable g_tune[kTunes] = {   // each row names its id: Init refuses a table out of order
     // id, name, value, slider min, max, step, section, what
@@ -90,6 +92,8 @@ Tunable g_tune[kTunes] = {   // each row names its id: Init refuses a table out 
     {kPushMass, "pushmass", 20, 0, 100, 0, "Living people",
      "kg: upper bound on each anatomical segment's impact mass; actual masses match the ragdoll's segments. "
      "0: no impacts, the steady push only"},
+    {kModelContact, "modelcontact", 1, 0, 1, 1, "Solver",
+     "Use skin-derived segment hulls for new ragdoll contacts. Projectile tracing uses the skin independently."},
 };
 // How each part floats against its own weight: the chest holds the lungs' air, bone and muscle in the limbs sink.
 // By mass the body comes to 1.06: a human body with air in its lungs is a little lighter than water, so it floats
@@ -177,6 +181,35 @@ struct Entry {
     JPH::Vec3 heldV[BODIES], heldW[BODIES];
 };
 std::unordered_map<const Ragdoll *, Entry> g_entries;
+std::unordered_map<std::string, std::vector<model_physics::ModelPtr>> g_models;
+
+const std::vector<model_physics::ModelPtr> &PartModels(void *frame, const Ragdoll &neutral) {
+    static const std::vector<model_physics::ModelPtr> empty;
+    if (!MML_HAS(mod::H, frame_meshes)) return empty;
+    char file[512];
+    if (!mod::H->model_file(mod::M, frame, file, sizeof file)) return empty;
+    auto [it, fresh] = g_models.try_emplace(file);
+    if (!fresh) return it->second;
+    constexpr model_physics::BonePart binding[] = {
+        {"pelvis", PELVIS}, {"back1", ABDOMEN}, {"back2", CHESTLOW}, {"back3", CHEST}, {"neck", HEAD},
+        {"r_shoulder", CHEST}, {"l_shoulder", CHEST}, {"r_arm", RUARM}, {"l_arm", LUARM},
+        {"r_elbow", RFARM}, {"l_elbow", LFARM}, {"r_thigh", RTHIGH}, {"l_thigh", LTHIGH},
+        {"r_shin", RSHIN}, {"l_shin", LSHIN}, {"r_foot", RFOOT}, {"l_foot", LFOOT},
+        {"rdhat_", model_physics::SeparateSurface, true}
+    };
+    std::array<model_physics::PartRest, BODIES> parts;
+    for (int i = 0; i < BODIES; ++i) {
+        const auto &b = JoltBridge::B(&neutral, i);
+        parts[i] = {JoltBridge::Origin(&neutral) + b.x,
+                    {{JoltBridge::Rot(b.q, {1,0,0}), JoltBridge::Rot(b.q, {0,1,0}), JoltBridge::Rot(b.q, {0,0,1})}}};
+    }
+    it->second = model_physics::SkeletalFrame(frame, binding, parts);
+    return it->second;
+}
+
+void RemoveSurfaces(const JPH::Ragdoll &rag) {
+    for (int i = 0; i < static_cast<int>(rag.GetBodyCount()); ++i) model_physics::Remove(rag.GetBodyID(i));
+}
 uint32_t g_nextGrip;
 unsigned g_nextGroup = 1;
 
@@ -1113,6 +1146,14 @@ int ShotPart(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point) {
     auto it = g_entries.find(r);
     return it == g_entries.end() ? -1 : articulation::ShotPart(*it->second.ragdoll,from,delta,point);
 }
+bool HasModelSurface(const Ragdoll *r) {
+    const auto it = g_entries.find(r);
+    if (it == g_entries.end()) return false;
+    const auto &rag = *it->second.ragdoll;
+    for (int i = 0; i < static_cast<int>(rag.GetBodyCount()); ++i)
+        if (model_physics::HasSurface(rag.GetBodyID(i))) return true;
+    return false;
+}
 
 namespace {
 V3 GripVec(MmlVec3 v) { return {v.x, v.y, v.z}; }
@@ -1291,7 +1332,10 @@ void Remove(Ragdoll *r) {
     ReleaseGrip(it->second, r);
     EndPass(it->second);
     if (it->second.seat) { jolt_world::System()->RemoveConstraint(it->second.seat); it->second.seat = nullptr; }
-    if (it->second.ragdoll) it->second.ragdoll->RemoveFromPhysicsSystem(false);
+    if (it->second.ragdoll) {
+        RemoveSurfaces(*it->second.ragdoll);
+        it->second.ragdoll->RemoveFromPhysicsSystem(false);
+    }
     g_entries.erase(it);
 }
 
@@ -1302,9 +1346,13 @@ void Clear() {
         EndPass(kv.second);
         if (kv.second.seat && jolt_world::Running()) jolt_world::System()->RemoveConstraint(kv.second.seat);
         kv.second.seat = nullptr;
-        if (kv.second.ragdoll) kv.second.ragdoll->RemoveFromPhysicsSystem(false);
+        if (kv.second.ragdoll) {
+            RemoveSurfaces(*kv.second.ragdoll);
+            kv.second.ragdoll->RemoveFromPhysicsSystem(false);
+        }
     }
     g_entries.clear();
+    g_models.clear();
 }
 
 bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckBy) {
@@ -1328,6 +1376,7 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     using RP = Ragdoll;
     Ragdoll neutral;
     neutral.Setup(r->reference.pts,r->reference.fwd,r->reference.rot);
+    const auto &models = PartModels(r->Model(), neutral);
     const V3 *N = r->reference.pts;
     TrunkAxes axes = TrunkAxes::From(N, r->reference.fwd);
     V3 pr = axes.pelvisRight, pf = axes.pelvisFront;
@@ -1348,7 +1397,9 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     for (int b = 0; b < BODIES; b++) {
         const JoltBridge::Body &bd = JoltBridge::B(r, b);
         JPH::RagdollSettings::Part &p = rs->mParts[b];
-        p.SetShape(ShapeOf(r, b, JoltBridge::Rotations(r)[18].r[1]));
+        const auto anatomy = ShapeOf(r, b, JoltBridge::Rotations(r)[18].r[1]);
+        const bool modelContact = T(kModelContact) > .5f && b < static_cast<int>(models.size()) && models[b];
+        p.SetShape(modelContact ? models[b]->collider : anatomy);
         p.mPosition = J(shift + bd.x);
         p.mRotation = J(bd.q);
         p.mMotionType = JPH::EMotionType::Dynamic;
@@ -1361,8 +1412,16 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
         p.mAllowSleeping = true;
         p.mNumVelocityStepsOverride = (unsigned)T(kVelocitySteps);
         p.mNumPositionStepsOverride = (unsigned)T(kPositionSteps);
-        p.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-        p.mMassPropertiesOverride.mMass = kMass[b];
+        // Clothing changes the contact surface, while a human's distribution
+        // of mass still follows the underlying anatomy.
+        if (modelContact) {
+            p.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+            p.mMassPropertiesOverride = anatomy->GetMassProperties();
+            p.mMassPropertiesOverride.ScaleToMass(kMass[b]);
+        } else {
+            p.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+            p.mMassPropertiesOverride.mMass = kMass[b];
+        }
         p.mLinearVelocity = J(bd.v);
         p.mAngularVelocity = J(bd.w);
         joints[b] = JPH::Mat44::sRotationTranslation(p.mRotation, p.mPosition);
@@ -1418,6 +1477,8 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     JPH::Ragdoll *rag = rs->CreateRagdoll(g_nextGroup++, (JPH::uint64)(uintptr_t)r, jolt_world::System());
     if (!rag) { *err = "Jolt could not make the ragdoll (body or constraint limit)"; return false; }
     rag->AddToPhysicsSystem(JPH::EActivation::Activate, false);
+    for (int b = 0; b < static_cast<int>(models.size()); ++b)
+        if (models[b]) model_physics::Register(rag->GetBodyID(b), models[b]);
     for (int b = 0; b < BODIES; b++)
         jolt_world::SetFloat(rag->GetBodyID(b), kFloat[b] * T(kBuoyancy), T(kWaterDrag), T(kWaterDrag) * 0.12f);
     e.settings = rs;
@@ -1475,7 +1536,10 @@ void Step(const std::vector<Ragdoll *> &all, float dt, const std::vector<smoke::
         ReleaseGrip(it->second, r);
         EndPass(it->second);
         if (it->second.seat) { jolt_world::System()->RemoveConstraint(it->second.seat); it->second.seat = nullptr; }
-        if (it->second.ragdoll) it->second.ragdoll->RemoveFromPhysicsSystem(false);
+        if (it->second.ragdoll) {
+            RemoveSurfaces(*it->second.ragdoll);
+            it->second.ragdoll->RemoveFromPhysicsSystem(false);
+        }
         it = g_entries.erase(it);
     }
     if (!jolt_world::Running()) return;
