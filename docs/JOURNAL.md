@@ -1432,3 +1432,12 @@ Eight live checks and the settings layout passed on each retail build.
 Mafia10Fixes hot-loaded `9015F4EC…` as generation 2 in PID 26504 and
 registered F8 with the setting enabled. Rollback files are under
 `MafiaModLoader/build/ragdoll-f8-20261206/owner-before/`.
+
+## 2026-12-06 — Comparison with the December 5 installation
+
+The host journal records the matched retail tests, the Phantom hood
+and police forearm investigations, and the loss of the legacy human-hit
+event on the model projectile path. See
+`../MafiaModLoader/docs/JOURNAL.md`, "Ragdoll comparison with the December
+5 installation". Experimental collision changes remain in the audit
+backup. Mafia10Fixes still runs the previously installed pair.
