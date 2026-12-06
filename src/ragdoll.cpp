@@ -282,6 +282,7 @@ bool Ragdoll::RebindModel(void *newModel, const PoseSnap &next, bool writePositi
     headwearChecked = false;
     headwearFrame = nullptr;
     hatFit = {};
+    ++poseRevision;
     restWrites = 0;
     shapeAtRest = false;
     return true;
@@ -531,6 +532,7 @@ void Ragdoll::Apply() {
     }
     const auto rootW = mod::WorldFrame(rootFrame);
     if (!rootW) return;
+    ++poseRevision;
     M3 rootRot = M3::FromWorld(rootW.data());
     const V3 rootOrigin{rootW[12], rootW[13], rootW[14]};
     struct AppliedFrame { void *frame; M3 rotation; V3 position; };

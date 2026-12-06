@@ -585,6 +585,9 @@ JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t *wheels = nul
         JPH::RefConst<JPH::Shape> hull;
         auto cached = previous.find(revision);
         if (revision && cached != previous.end()) hull = cached->second;
+        else if (m.hullIsTriangles && (i >= 64 || !(m.wheelParts >> i & 1))) {
+            hull = model_physics::CookMesh(part, static_cast<int>(i) != m.hullExterior);
+        }
         else {
             JPH::Array<JPH::Vec3> pts;
             pts.reserve(part.size());
@@ -624,6 +627,29 @@ bool PoseOf(const smoke::Mover &m, V3 *pos, JPH::Quat *rot, unsigned *version) {
     return false;
 }
 
+JPH::MassProperties CarMassProperties(const JPH::Shape &shape, float mass) {
+    if (!shape.MustBeStatic()) {
+        auto properties = shape.GetMassProperties();
+        properties.ScaleToMass(mass);
+        return properties;
+    }
+
+    // Open visual meshes have no defined volume. Use their bounds for inertia
+    // only; the solver still meets the original exterior triangles.
+    const auto bounds = shape.GetLocalBounds();
+    JPH::MassProperties properties;
+    properties.SetMassAndInertiaOfSolidBox(JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(.05f)), 1.0f);
+    properties.ScaleToMass(mass);
+    properties.Translate(bounds.GetCenter());
+    return properties;
+}
+
+JPH::EMotionQuality CarMotionQuality(const JPH::Shape &shape) {
+    // Triangle surfaces have no inner radius for body-level CCD. Convex
+    // limbs can still sweep continuously against them.
+    return shape.GetInnerRadius() > 0.f ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+}
+
 Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &rot, unsigned version, bool *created) {
     JPH::BodyInterface &bi = Bodies();
     *created = false;
@@ -636,9 +662,9 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
         Kinematic &k = it->second;
         bi.SetShape(k.body, shape, false, JPH::EActivation::Activate);
         if (k.dynamic) {
+            bi.SetMotionQuality(k.body, CarMotionQuality(*shape));
             // SetShape's default density would overwrite the game's vehicle mass.
-            auto properties = shape->GetMassProperties();
-            properties.ScaleToMass(m.mass);
+            const auto properties = CarMassProperties(*shape, m.mass);
             JPH::BodyLockWrite lock(g_w->system->GetBodyLockInterfaceNoLock(), k.body);
             auto *motion = lock.GetBody().GetMotionProperties();
             motion->SetMassProperties(motion->GetAllowedDOFs(), properties);
@@ -673,7 +699,9 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
         s.mLinearDamping = 0.0f;
         s.mAngularDamping = 0.0f;
         s.mAllowSleeping = false;
-        s.mMotionQuality = JPH::EMotionQuality::LinearCast;
+        s.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+        s.mMassPropertiesOverride = CarMassProperties(*shape, m.mass);
+        s.mMotionQuality = CarMotionQuality(*shape);
     }
     JPH::BodyID id = bi.CreateAndAddBody(s, JPH::EActivation::Activate);
     if (id.IsInvalid()) return nullptr;
@@ -775,7 +803,7 @@ void DropCabin(std::unordered_map<const void *, Kinematic>::iterator it) {
 }
 
 JPH::RefConst<JPH::Shape> TwoSidedMesh(const smoke::Mover &m) {
-    return m.hull && m.hullIsTriangles ? model_physics::CookTwoSidedMesh(*m.hull) : nullptr;
+    return m.hull && m.hullIsTriangles ? model_physics::CookMesh(*m.hull, true) : nullptr;
 }
 
 bool AddCabinPanel(JPH::StaticCompoundShapeSettings &cabin, const V3 *triangle, V3 outward) {
@@ -1276,21 +1304,21 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     ApplyScenery();
     // Keep at most four 120 Hz substeps per native tick. Otherwise an expensive
     // contact increases the next tick's interval and asks for even more solves.
-    // Follow the most recent window of the native movement at its measured speed.
+    // Keep the entire native interval so bodies and their timers stay in sync
+    // during sustained low frame rates.
     constexpr int maxCollisionSteps = 4;
     constexpr float substepsPerSecond = 120.f;
-    const float step = std::min(dt, maxCollisionSteps / substepsPerSecond);
-    ApplyKinematics(dt, step, movers);
-    ApplyCabins(dt, step, movers);
+    ApplyKinematics(dt, dt, movers);
+    ApplyCabins(dt, dt, movers);
     if (attachSeats) attachSeats();
     if (dt <= 0) { g_occupantCabins.clear(); return; }
-    const int collisionSteps = std::max(1, (int)std::ceil(step * substepsPerSecond - 1e-3f));
+    const int collisionSteps = std::clamp((int)std::ceil(dt * substepsPerSecond - 1e-3f), 1, maxCollisionSteps);
     double t0 = Now();
     RememberVelocities();
-    ApplyPersonPushes(step);
-    ApplyWater(step);
+    ApplyPersonPushes(dt);
+    ApplyWater(dt);
     for (auto &entry : g_holder) entry.second.touching = false;
-    JPH::EPhysicsUpdateError e = g_w->system->Update(step, collisionSteps, g_w->temp.get(), g_w->jobs.get());
+    JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
     // Restoring collisions while the driver overlaps Tommy can prop up the
     // pelvis or push it across the street after the hands have let go.
     for (auto it = g_holder.begin(); it != g_holder.end();) {

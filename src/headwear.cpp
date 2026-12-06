@@ -58,6 +58,7 @@ struct MountedHat {
     float floorLift=0;
     float maxSlideStep=0;
     unsigned slideFrames=0;
+    unsigned poseRevision=0;
     bool seen=true;
     model_physics::ModelPtr collision;
 };
@@ -398,7 +399,8 @@ void FindMount(Ragdoll &body,V3 torso,float dt) {
         const V3 local{pose.pos.x, pose.pos.y, pose.pos.z};
         const float scale=Len(M3::Raw(world).r[0]);
         const auto orientation=JoltRotation(QuatOf(M3::FromWorld(world)));
-        mounted.emplace(frame,MountedHat{body.serial,neck,&model->first,&model->second,local,pos,orientation,scale});
+        auto &hat=mounted.emplace(frame,MountedHat{body.serial,neck,&model->first,&model->second,local,pos,orientation,scale}).first->second;
+        hat.poseRevision=body.poseRevision;
         body.headwearFrame=frame;
         auto &fit=body.hatFit;
         const V3 size=model->second.dimensions;
@@ -477,7 +479,7 @@ void Advance(Ragdoll &body,float dt) {
     if (body.headwearChecked && !body.headwearFrame) return;
     const V3 torso=(body.BodyPos(Ragdoll::B_CHEST)+body.BodyPos(Ragdoll::B_PELVIS))*.5f;
     if (!body.headwearChecked) {
-        FindMount(body,torso,dt);
+        if (H->frame_refresh(M,body.model,0)) FindMount(body,torso,dt);
         return;
     }
     void *frame=body.headwearFrame;
@@ -489,6 +491,12 @@ void Advance(Ragdoll &body,float dt) {
     auto &hat=it->second;
     hat.seen=true;
     if (!(dt>0)) return;
+    if (hat.poseRevision!=body.poseRevision) {
+        // The current physics pose has been written to local transforms.
+        // Resolve its world matrices before the next render flush.
+        if (!H->frame_refresh(M,body.model,0)) return;
+        hat.poseRevision=body.poseRevision;
+    }
     V3 base,tip;
     float radius;
     body.BodyCapsule(Ragdoll::B_HEAD,&base,&tip,&radius);
@@ -532,6 +540,7 @@ void Advance(Ragdoll &body,float dt) {
             fit.lift=hat.visibleLift;
             fit.liftRate=0;
         } else if (H->bone_set(M,frame,nullptr,&local.x)) {
+            hat.poseRevision=++body.poseRevision;
             hat.visibleLift=fit.lift;
             hat.floorLift=nextFloor;
             if (!H->frame_world(M,frame,world)) return;
@@ -559,6 +568,9 @@ void Advance(Ragdoll &body,float dt) {
     if (!ShapeClear(hat.collision->collider,q,position,others)) return;
     const V3 spin=F(rotationDelta.GetAngularVelocity(dt));
     if (Release(body,frame,hat,position,rotation,q,velocity,spin,up,ownerGroup)) {
+        const auto joint=*hat.name+"_scalp";
+        jolt_ragdoll::HideDrawnAttachment(&body,joint.c_str());
+        ++body.poseRevision;
         mounted.erase(it);
         body.headwearFrame=nullptr;
     }

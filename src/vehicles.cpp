@@ -1,11 +1,7 @@
 // The vehicles as the physics sees them (vehicles.h).
 //
-// Sample the visible parts in the car's own frame. Changed doors and detached parts update the
-// compound while unchanged parts keep their cooked hulls. The loader supplies the posed meshes; the
-// triangles in the car's frame, one hull a visual (a single hull of a whole car fills the space under its bumpers).
-// Parts smaller than 8 cm (lamps, badges) and flat ones (panes, plates: no volume for a hull) are left out; a part
-// whose frame is the model's WHL<n> or WHR<n> is a wheel (mafia-ragdoll's vehicles.cpp, from the cars' .4ds files
-// then; the meshes the game draws now).
+// Sample the visible panels in the car's own frame. Fixed panels share a triangle mesh.
+// Doors and wheel shapes stay separate so changes at a hinge or axle only recook that part.
 #include "vehicles.h"
 #include <windows.h>
 #include <algorithm>
@@ -41,6 +37,8 @@ struct CarBody {
     std::vector<std::vector<V3>> parts;
     std::vector<char> wheel;
     std::vector<uint32_t> nativeWheels;
+    int fixedPart = -1;
+    size_t fixedPieces = 0;
     void *root = nullptr;
     unsigned version = 0;
     ULONGLONG refreshAt = 0;
@@ -175,6 +173,7 @@ const CarBody *Body(void *car) {
     body.root = root;
     body.version = cached.version + 1;
     body.refreshAt = now + (n ? 80 : 500);
+    bool reuseFixed = cached.root == root && cached.fixedPart >= 0;
     for (int i = 0; i < n; ++i) {
         PiecePose &p = poses[i];
         const auto *old = reused[i];
@@ -195,13 +194,31 @@ const CarBody *Body(void *car) {
         p.part = -1;
         if (old && old->part < 0) continue;
         std::vector<V3> points(body.all.begin() + p.first, body.all.end());
-        if (!old && Unfit(points)) continue;
+        if (!old && (points.size() < 3 || (p.wheel && Unfit(points)))) continue;
+        if (!p.wheel && !p.door) {
+            if (body.fixedPart < 0) {
+                body.fixedPart = static_cast<int>(body.parts.size());
+                body.parts.emplace_back();
+                body.wheel.push_back(false);
+                body.nativeWheels.push_back(0);
+                body.revisions.push_back(0);
+            }
+            p.part = body.fixedPart;
+            auto &surface = body.parts[p.part];
+            surface.insert(surface.end(), points.begin(), points.end());
+            ++body.fixedPieces;
+            reuseFixed &= old && old->part == cached.fixedPart;
+            continue;
+        }
         p.part = (int)body.parts.size();
         body.parts.push_back(std::move(points));
         body.wheel.push_back(p.wheel);
         body.nativeWheels.push_back(p.nativeWheel);
         body.revisions.push_back(old ? cached.revisions[old->part] : ++g_nextHull);
     }
+    if (body.fixedPart >= 0)
+        body.revisions[body.fixedPart] = reuseFixed && body.fixedPieces == cached.fixedPieces
+            ? cached.revisions[cached.fixedPart] : ++g_nextHull;
     body.poses = std::move(poses);
     cached = std::move(body);
     return cached.parts.empty() ? nullptr : &cached;
@@ -266,6 +283,7 @@ bool MoverOf(void *car, smoke::Mover *out) {
     m.hullParts = &body->parts;
     m.nativeWheels = &body->nativeWheels;
     m.hullRevisions = &body->revisions;
+    m.hullExterior = body->fixedPart;
     for (size_t i = 0; i < body->wheel.size() && i < 64; i++) if (body->wheel[i]) m.wheelParts |= 1ull << i;
     m.shapeVersion = body->version;
     m.hullIsTriangles = true;

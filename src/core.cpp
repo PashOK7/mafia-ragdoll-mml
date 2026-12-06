@@ -892,6 +892,7 @@ void KeptTick() {
 // Register corpse parts only. Living actors, including temporary knockdowns, use the game's bullet collision.
 void GiveShapes() {
     MmlCapsule caps[Ragdoll::BulletShapeCount()]{};
+    const bool proceduralHits = MML_HAS(H, projectile_human_hit) && H->projectile_human_hit;
     for (auto &r : g_ragdolls) {
         const bool dead = r->sceneCorpse || IsDead(r->actor);
         const bool modelSurface = dead && jolt_ragdoll::HasModelSurface(r.get());
@@ -904,7 +905,7 @@ void GiveShapes() {
             r->shapeAtRest = false;
             continue;
         }
-        if (modelSurface) {
+        if (modelSurface && proceduralHits) {
             if (!r->shapeAtRest)
                 r->shapeAtRest = H->bullet_shape(M, r->actor, nullptr, MML_BULLET_EXTERNAL_SHAPE) != 0;
             continue;
@@ -1396,15 +1397,17 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
     if (!g_cfg.enabled || !g_cfg.bullets) return 0;
     const V3 from = FromApi(segment->from), axis = FromApi(segment->direction), origin = FromApi(segment->origin);
     float limit = segment->limit;
+    const bool proceduralHits = MML_HAS(H, projectile_human_hit) && H->projectile_human_hit;
     for (const auto &body : g_ragdolls) {
-        if (!jolt_ragdoll::HasModelSurface(body.get()) || (!body->sceneCorpse && !IsDead(body->actor))) continue;
+        if (!proceduralHits || !jolt_ragdoll::HasModelSurface(body.get()) ||
+            (!body->sceneCorpse && !IsDead(body->actor))) continue;
         const auto offset = body->Center() - from;
         if (Len(offset - axis * std::clamp(Dot(offset, axis), 0.f, limit)) > 2.f) continue;
         V3 point;
-        const int part = jolt_ragdoll::ShotPart(body.get(), from, axis * limit, &point);
-        if (part < 0) continue;
+        const int shape = jolt_ragdoll::CorpseShotShape(body.get(), from, axis * limit, &point);
+        if (shape < 0) continue;
         limit = Len(point - from);
-        *hit = {limit, CorpseBody, reinterpret_cast<uintptr_t>(body->actor), part};
+        *hit = {limit, CorpseBody, reinterpret_cast<uintptr_t>(body->actor), shape};
     }
     for (auto &o : g_occupants) {
         if (!o.rail && !o.wreckModel) continue;
@@ -1422,7 +1425,9 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
         for (const auto &r : g_ragdolls) {
             if (Len(r->Center() - point) > 2.f) continue;
             V3 contact{};
-            if (jolt_ragdoll::ShotPart(r.get(), from, point - from, &contact) >= 0) return true;
+            const auto trace = r->sceneCorpse || IsDead(r->actor)
+                ? jolt_ragdoll::CorpseShotShape : jolt_ragdoll::ShotPart;
+            if (trace(r.get(), from, point - from, &contact) >= 0) return true;
         }
         return false;
     };
@@ -1446,10 +1451,24 @@ int ImpactProjectile(const MmlProjectileSegment *segment, const MmlProjectileHit
         return 1;
     }
     if (hit->kind == CorpseBody) {
-        Ragdoll *body = Find(reinterpret_cast<void *>(hit->object));
+        void *actor = reinterpret_cast<void *>(hit->object);
+        Ragdoll *body = Find(actor);
         if (!body) return 0;
-        const float dv = Kick(body, axis, point, segment->damage, hit->part, g_cfg.shot);
-        g_lastBullet = {body->actor, point, hit->part, hit->part, dv, g_tick};
+        const unsigned serial = body->serial;
+        const int shape = hit->part, part = Ragdoll::BulletBody(shape);
+        MmlHumanHit contact{};
+        contact.dir = ToApi(axis);
+        contact.pos = ToApi(point);
+        contact.damage = segment->damage;
+        if (MML_HAS(H, projectile_human_hit) && H->projectile_human_hit) {
+            const int accepted = H->projectile_human_hit(M, segment, actor, shape + 1, &contact);
+            if (accepted == 0) return 1;
+            body = Find(actor);
+            if (!body || body->serial != serial) return 1;
+        }
+        const V3 at = FromApi(contact.pos);
+        const float dv = Kick(body, FromApi(contact.dir), at, contact.damage, part, g_cfg.shot);
+        g_lastBullet = {actor, at, shape, part, dv, g_tick};
         ++g_corpseHits;
         return 1;
     }
@@ -3027,6 +3046,13 @@ void RenderEnd() {
 // Stage 1 is after the world's actual drawing, unlike RENDER_BEGIN's pose preparation.
 void Rendered() {
     if (!g_cfg.enabled) return;
+    if (g_cfg.bullets && MML_HAS(H, projectile_human_hit) && H->projectile_human_hit) {
+        for (const auto &body : g_ragdolls) {
+            if (!body->Model() || g_freed.count(body->Model()) || body->UsesAny(g_freed) ||
+                (!body->sceneCorpse && !IsDead(body->actor))) continue;
+            jolt_ragdoll::CaptureDrawnSkin(body.get());
+        }
+    }
     TracePedestrians(TrajectoryStage::WorldDrawn);
     for (auto &o : g_occupants) {
         if (!o.sampleDraw) continue;

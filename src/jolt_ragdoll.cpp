@@ -138,7 +138,16 @@ struct HandConstraint {
     GripClock::time_point lastUpdate;
 };
 
+struct SkeletalModel {
+    std::vector<model_physics::ModelPtr> parts;
+    std::vector<model_physics::SkinSurface> skin;
+};
+
 struct Entry {
+    const SkeletalModel *model = nullptr;
+    std::vector<model_physics::SkinPose> drawnSkin;
+    void *drawnModel = nullptr;
+    unsigned drawnRevision = 0;
     unsigned serial = 0;
     bool hasModelSurface = false;
     JPH::Ref<JPH::RagdollSettings> settings;
@@ -182,10 +191,10 @@ struct Entry {
     JPH::Vec3 heldV[BODIES], heldW[BODIES];
 };
 std::unordered_map<const Ragdoll *, Entry> g_entries;
-std::unordered_map<std::string, std::vector<model_physics::ModelPtr>> g_models;
+std::unordered_map<std::string, SkeletalModel> g_models;
 
-const std::vector<model_physics::ModelPtr> &PartModels(void *frame, const Ragdoll &neutral) {
-    static const std::vector<model_physics::ModelPtr> empty;
+const SkeletalModel &PartModels(void *frame, const Ragdoll &neutral) {
+    static const SkeletalModel empty;
     if (!MML_HAS(mod::H, frame_meshes)) return empty;
     char file[512];
     if (!mod::H->model_file(mod::M, frame, file, sizeof file)) return empty;
@@ -196,7 +205,8 @@ const std::vector<model_physics::ModelPtr> &PartModels(void *frame, const Ragdol
         {"r_shoulder", CHEST}, {"l_shoulder", CHEST}, {"r_arm", RUARM}, {"l_arm", LUARM},
         {"r_elbow", RFARM}, {"l_elbow", LFARM}, {"r_thigh", RTHIGH}, {"l_thigh", LTHIGH},
         {"r_shin", RSHIN}, {"l_shin", LSHIN}, {"r_foot", RFOOT}, {"l_foot", LFOOT},
-        {"rdhat_", model_physics::SeparateSurface, true}
+        {"r_hand", RFARM, false, BODIES}, {"l_hand", LFARM, false, BODIES + 1},
+        {"rdhat_", model_physics::SeparateSurface, true, HEAD}
     };
     std::array<model_physics::PartRest, BODIES> parts;
     for (int i = 0; i < BODIES; ++i) {
@@ -204,7 +214,8 @@ const std::vector<model_physics::ModelPtr> &PartModels(void *frame, const Ragdol
         parts[i] = {JoltBridge::Origin(&neutral) + b.x,
                     {{JoltBridge::Rot(b.q, {1,0,0}), JoltBridge::Rot(b.q, {0,1,0}), JoltBridge::Rot(b.q, {0,0,1})}}};
     }
-    it->second = model_physics::SkeletalFrame(frame, binding, parts);
+    auto &model = it->second;
+    model.parts = model_physics::SkeletalFrame(frame, binding, parts, &model.skin);
     return it->second;
 }
 
@@ -1150,6 +1161,38 @@ int ShotPart(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point) {
     auto it = g_entries.find(r);
     return it == g_entries.end() ? -1 : articulation::ShotPart(*it->second.ragdoll,from,delta,point);
 }
+int CorpseShotShape(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point) {
+    const auto it = g_entries.find(r);
+    if (it == g_entries.end()) return -1;
+    const auto &entry = it->second;
+    if (entry.drawnModel && entry.drawnModel == r->Model())
+        return model_physics::TraceSkin(entry.model->skin, entry.drawnSkin, from, delta, point);
+    return articulation::ShotPart(*entry.ragdoll, from, delta, point);
+}
+void CaptureDrawnSkin(const Ragdoll *r) {
+    const auto it = g_entries.find(r);
+    if (it == g_entries.end()) return;
+    auto &entry = it->second;
+    if (!entry.model || entry.model->skin.empty()) return;
+    if (entry.drawnModel == r->Model() && entry.drawnRevision == r->poseRevision) return;
+    // TickShoot can run after the native animator has written a different
+    // pose. Keep the matrices from the preceding world draw.
+    entry.drawnModel = model_physics::CaptureSkin(r->Model(), entry.model->skin, entry.drawnSkin) ? r->Model() : nullptr;
+    entry.drawnRevision = r->poseRevision;
+}
+void HideDrawnAttachment(const Ragdoll *r, const char *joint) {
+    const auto it = g_entries.find(r);
+    if (it == g_entries.end()) return;
+    auto &entry = it->second;
+    if (!entry.drawnModel || entry.drawnModel != r->Model()) return;
+    for (size_t mesh = 0; mesh < entry.drawnSkin.size(); ++mesh) {
+        auto &pose = entry.drawnSkin[mesh];
+        if (!pose.present) continue;
+        const auto &bones = entry.model->skin[mesh].bones;
+        for (size_t i = 0; i < bones.size(); ++i)
+            if (bones[i].needsVisibleFrame && _stricmp(bones[i].name.c_str(), joint) == 0) pose.hidden[i] = true;
+    }
+}
 bool HasModelSurface(const Ragdoll *r) {
     const auto it = g_entries.find(r);
     return it != g_entries.end() && it->second.hasModelSurface;
@@ -1364,7 +1407,7 @@ void PrepareModel(void *frame) {
     if (!Ragdoll::ReferencePose(frame, &reference, &error)) return;
     Ragdoll neutral;
     neutral.Setup(reference.pts, reference.fwd, reference.rot);
-    const auto &parts = PartModels(frame, neutral);
+    const auto &parts = PartModels(frame, neutral).parts;
     if (std::ranges::none_of(parts, [](const auto &part) { return !!part; })) g_models.erase(file);
 }
 
@@ -1389,7 +1432,8 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     using RP = Ragdoll;
     Ragdoll neutral;
     neutral.Setup(r->reference.pts,r->reference.fwd,r->reference.rot);
-    const auto &models = PartModels(r->Model(), neutral);
+    const auto &model = PartModels(r->Model(), neutral);
+    const auto &models = model.parts;
     const V3 *N = r->reference.pts;
     TrunkAxes axes = TrunkAxes::From(N, r->reference.fwd);
     V3 pr = axes.pelvisRight, pf = axes.pelvisFront;
@@ -1400,6 +1444,7 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
     auto dir = [&](int a, int b) { return Norm(N[b] - N[a]); };
 
     Entry e;
+    e.model = &model;
     e.serial = r->serial;
     JPH::Ref<JPH::Skeleton> sk = new JPH::Skeleton;
     for (int b = 0; b < BODIES; b++) sk->AddJoint(kName[b], kParent[b]);
@@ -1412,7 +1457,7 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
         JPH::RagdollSettings::Part &p = rs->mParts[b];
         const auto anatomy = ShapeOf(r, b, JoltBridge::Rotations(r)[18].r[1]);
         const bool modelContact = T(kModelContact) > .5f && b < static_cast<int>(models.size()) && models[b];
-        p.SetShape(modelContact ? models[b]->collider : anatomy);
+        p.SetShape(modelContact ? model_physics::AnatomicalContact(*models[b]->collider, *anatomy) : anatomy);
         p.mPosition = J(shift + bd.x);
         p.mRotation = J(bd.q);
         p.mMotionType = JPH::EMotionType::Dynamic;
@@ -1437,7 +1482,10 @@ bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckB
         }
         p.mLinearVelocity = J(bd.v);
         p.mAngularVelocity = J(bd.w);
-        joints[b] = JPH::Mat44::sRotationTranslation(p.mRotation, p.mPosition);
+        // Measure the permanent exclusions in the bind pose. An arm already
+        // intersecting the torso at death must be able to collide with it later.
+        const auto &rest = JoltBridge::B(&neutral, b);
+        joints[b] = JPH::Mat44::sRotationTranslation(J(rest.q), J(rest.x));
     }
     // The joints, child by child.
     auto ball = [&](int child, int point, const V3 &c, const V3 &f, const Anatomy &a) {
@@ -1704,6 +1752,18 @@ std::string BodyReport(const std::string &args) {
         }
         s += Fmt("\n  %-10s v %5.2f m/s  w %5.1f rad/s  overlaps %u, deepest %.3f m: %s", kName[b], Len(v), Len(wv),
                  (unsigned)hits.mHits.size(), deepest, what.c_str());
+    }
+    s += "\n  self-contact exclusions:";
+    for (int a = 0; a < BODIES; ++a) {
+        const auto &group = e->settings->mParts[a].mCollisionGroup;
+        if (!group.GetGroupFilter()) continue;
+        for (int b = a + 1; b < BODIES; ++b) {
+            if (kParent[b] == a) continue;
+            auto first = group, second = e->settings->mParts[b].mCollisionGroup;
+            first.SetGroupID(0);
+            second.SetGroupID(0);
+            if (!first.CanCollide(second)) s += Fmt("\n  %s / %s", kName[a], kName[b]);
+        }
     }
     // Every joint against its limits (degrees): swing about the constraint's y (plane half cone) and z (normal half
     // cone), twist about x; a hinge's angle. OVER: outside the limit (a joint turned past it and held there).

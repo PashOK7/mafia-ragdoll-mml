@@ -3,6 +3,7 @@
 #include "jolt_world.h"
 #include "mod.h"
 #include "model_skeleton.h"
+#include <Jolt/Geometry/RayTriangle.h>
 #include <Jolt/Geometry/Triangle.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -13,6 +14,7 @@
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -356,20 +358,26 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact r
     return model;
 }
 
-JPH::RefConst<JPH::Shape> CookTwoSidedMesh(std::span<const V3> points) {
+JPH::RefConst<JPH::Shape> CookMesh(std::span<const V3> points, bool twoSided) {
     JPH::TriangleList triangles;
-    triangles.reserve(points.size() / 3 * 2);
+    triangles.reserve(points.size() / 3 * (twoSided ? 2 : 1));
     for (size_t i = 0; i + 2 < points.size(); i += 3) {
         const auto a = J(points[i]), b = J(points[i+1]), c = J(points[i+2]);
         const auto primitive = static_cast<unsigned>(i / 3);
         triangles.emplace_back(a,b,c,0,primitive);
-        triangles.emplace_back(a,c,b,0,primitive);
+        if (twoSided) triangles.emplace_back(a,c,b,0,primitive);
     }
     if (triangles.empty()) return {};
     JPH::MeshShapeSettings settings(triangles);
-    settings.mPerTriangleUserData = true;
+    settings.mPerTriangleUserData = twoSided;
     const auto mesh = settings.Create();
     return mesh.IsValid() ? mesh.Get() : JPH::RefConst<JPH::Shape>{};
+}
+
+JPH::RefConst<JPH::Shape> AnatomicalContact(const JPH::Shape &surface, const JPH::Shape &anatomy) {
+    const auto offset = anatomy.GetCenterOfMass() - surface.GetCenterOfMass();
+    if (offset.IsNearZero()) return &surface;
+    return new JPH::OffsetCenterOfMassShape(&surface, offset);
 }
 
 ModelPtr Scale(ModelPtr model, float scale) {
@@ -437,7 +445,7 @@ ModelPtr RigidFrame(void *frame) {
 }
 
 std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> binding,
-                                   std::span<const PartRest> parts) {
+                                   std::span<const PartRest> parts, std::vector<SkinSurface> *skin) {
     char file[512];
     if (!mod::H->model_file(mod::M, frame, file, sizeof file)) return {};
     std::vector<MmlModelNode> nodes;
@@ -446,57 +454,90 @@ std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> bindi
     if (!ReadSkeleton(file, nodes, rest, &why)) return {};
     std::vector<Surface> surfaces(parts.size());
     std::vector<int> nodePart(nodes.size(), -1);
+    std::vector<int> hitPart(nodes.size(), -1);
     for (size_t i = 0; i < nodes.size(); ++i) {
         const auto found = std::ranges::find_if(binding, [&](const BonePart &bone) {
             return bone.prefix ? _strnicmp(bone.name, nodes[i].name, std::strlen(bone.name)) == 0
                                : _stricmp(bone.name, nodes[i].name) == 0;
         });
-        if (found != binding.end()) nodePart[i] = found->part;
-        else if (nodes[i].parent >= 0) nodePart[i] = nodePart[nodes[i].parent];
+        if (found != binding.end()) {
+            nodePart[i] = found->part;
+            hitPart[i] = found->hitPart >= 0 ? found->hitPart : found->part;
+        } else if (nodes[i].parent >= 0) {
+            nodePart[i] = nodePart[nodes[i].parent];
+            hitPart[i] = hitPart[nodes[i].parent];
+        }
     }
     for (size_t meshIndex = 0; meshIndex < nodes.size(); ++meshIndex) {
         const auto &node = nodes[meshIndex];
         if (node.frame_type != 1 || (node.visual_type != 2 && node.visual_type != 3)) continue;
         MmlSkinMesh mesh{};
         if (!mod::H->skin_get(mod::M, file, node.name, 0, &mesh)) continue;
-        struct Bone { M3 basis; V3 origin; int part; };
-        std::vector<Bone> bones(mesh.skin.bones, {rest[meshIndex].basis, rest[meshIndex].pos, nodePart[meshIndex]});
+        SkinSurface painted;
+        if (skin) {
+            painted.name = node.name;
+            painted.bones.resize(mesh.skin.bones);
+            painted.vertices.resize(mesh.skin.vertices);
+            painted.triangles.reserve(mesh.triangles);
+        }
+        struct Bone { M3 basis; V3 origin; int part, hit; };
+        std::vector<Bone> bones(mesh.skin.bones,
+            {rest[meshIndex].basis, rest[meshIndex].pos, nodePart[meshIndex], hitPart[meshIndex]});
         for (size_t i = 0; i < bones.size(); ++i) {
-            const auto &skin = mesh.skin.bone[i];
-            if (!skin.joint || !*skin.joint) continue;
+            const auto &bone = mesh.skin.bone[i];
+            if (!bone.joint || !*bone.joint) continue;
             const auto found = std::ranges::find_if(nodes, [&](const MmlModelNode &n) {
-                return _stricmp(n.name, skin.joint) == 0;
+                return _stricmp(n.name, bone.joint) == 0;
             });
             if (found == nodes.end()) continue;
             const size_t j = found - nodes.begin();
             const auto &joint = rest[j];
-            bones[i] = {M3::Raw(skin.bind) * joint.basis,
-                        joint.pos + joint.basis.Apply({skin.bind[12], skin.bind[13], skin.bind[14]}), nodePart[j]};
+            const auto bind = M3::Raw(bone.bind);
+            const V3 offset{bone.bind[12], bone.bind[13], bone.bind[14]};
+            bones[i] = {bind * joint.basis, joint.pos + joint.basis.Apply(offset), nodePart[j], hitPart[j]};
+            if (skin) painted.bones[i] = {bone.joint, bind, offset, nodePart[j] == SeparateSurface};
         }
         std::vector<V3> points(mesh.skin.vertices);
         std::vector<int> owners(mesh.skin.vertices, -1);
+        std::vector<int> hitOwners(skin ? mesh.skin.vertices : 0, -1);
         for (uint32_t i = 0; i < mesh.skin.vertices; ++i) {
             const V3 local{mesh.pos[3*i], mesh.pos[3*i+1], mesh.pos[3*i+2]};
+            if (skin) painted.vertices[i].position = local;
             points[i] = rest[meshIndex].pos + rest[meshIndex].basis.Apply(local);
             owners[i] = nodePart[meshIndex];
+            if (skin) hitOwners[i] = hitPart[meshIndex];
             V3 skinned{};
             float total = 0.f, best = 0.f;
-            for (unsigned j = 0; j < mesh.skin.count[i]; ++j) {
+            for (unsigned j = 0; j < std::min<unsigned>(mesh.skin.count[i], MML_SKIN_INFLUENCES); ++j) {
                 const auto k = i * MML_SKIN_INFLUENCES + j;
                 if (mesh.skin.index[k] >= bones.size()) continue;
                 const auto &bone = bones[mesh.skin.index[k]];
                 const float weight = mesh.skin.weight[k];
                 skinned += (bone.origin + bone.basis.Apply(local)) * weight;
                 total += weight;
-                if (bone.part != -1 && weight > best) { owners[i] = bone.part; best = weight; }
+                if (bone.part != -1 && weight > best) {
+                    owners[i] = bone.part;
+                    if (skin) hitOwners[i] = bone.hit;
+                    best = weight;
+                }
+                if (skin) {
+                    auto &vertex = painted.vertices[i];
+                    vertex.joints[vertex.count] = mesh.skin.index[k];
+                    vertex.weights[vertex.count++] = weight;
+                }
             }
             if (total > .001f) points[i] = skinned * (1.f / total);
         }
         for (int i = 0; i < mesh.triangles * 3; i += 3) {
             const auto a = mesh.index[i], b = mesh.index[i+1], c = mesh.index[i+2];
             if (std::max({a,b,c}) >= points.size()) continue;
-            if (owners[a] == SeparateSurface || owners[b] == SeparateSurface || owners[c] == SeparateSurface) continue;
             const int part = owners[b] == owners[c] ? owners[b] : owners[a] >= 0 ? owners[a] : owners[b];
+            if (skin) {
+                const int label = hitOwners[b] == hitOwners[c] ? hitOwners[b] : hitOwners[a];
+                const int target = label >= 0 ? label : part;
+                if (target >= 0) painted.triangles.push_back({a, b, c, target});
+            }
+            if (owners[a] == SeparateSurface || owners[b] == SeparateSurface || owners[c] == SeparateSurface) continue;
             if (part < 0 || static_cast<size_t>(part) >= parts.size()) continue;
             auto &surface = surfaces[part];
             const auto &restPart = parts[part];
@@ -506,11 +547,91 @@ std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> bindi
                 surface.vertices.push_back(inverse.Apply(points[vertex] - restPart.origin));
             }
         }
+        if (skin && !painted.triangles.empty()) skin->push_back(std::move(painted));
     }
     std::vector<ModelPtr> models;
     models.reserve(parts.size());
     for (const auto &surface : surfaces) models.push_back(Cook(surface, Kind::Skeletal));
     return models;
+}
+
+bool CaptureSkin(void *frame, std::span<const SkinSurface> skin, std::vector<SkinPose> &poses) {
+    poses.resize(skin.size());
+    bool captured = false;
+    std::string prefix;
+    const auto find = [&](const std::string &name) {
+        void *node = mod::H->frame_find_child(mod::M, frame, name.c_str());
+        if (!node) {
+            if (prefix.empty()) {
+                if (const char *name = mod::FrameInfo(frame).name) prefix = std::string(name) + '.';
+            }
+            if (!prefix.empty()) node = mod::H->frame_find_child(mod::M, frame, (prefix + name).c_str());
+        }
+        return mod::WorldFrame(node);
+    };
+    for (size_t meshIndex = 0; meshIndex < skin.size(); ++meshIndex) {
+        const auto &mesh = skin[meshIndex];
+        auto &surface = poses[meshIndex];
+        const auto root = find(mesh.name);
+        surface.present = static_cast<bool>(root);
+        if (!root) continue;
+        captured = true;
+        surface.base = {{root[12], root[13], root[14]}, M3::Raw(root.data())};
+        surface.palette.assign(mesh.bones.size(), surface.base);
+        surface.hidden.assign(mesh.bones.size(), false);
+        for (size_t i = 0; i < mesh.bones.size(); ++i) {
+            const auto &bone = mesh.bones[i];
+            if (bone.name.empty()) continue;
+            const auto pose = find(bone.name);
+            if (!pose) {
+                surface.hidden[i] = bone.needsVisibleFrame;
+                continue;
+            }
+            const auto basis = M3::Raw(pose.data());
+            surface.hidden[i] = bone.needsVisibleFrame && Len(basis.r[0]) < .001f;
+            surface.palette[i] = {V3{pose[12], pose[13], pose[14]} + basis.Apply(bone.offset), bone.bind * basis};
+        }
+    }
+    return captured;
+}
+
+int TraceSkin(std::span<const SkinSurface> skin, std::span<const SkinPose> poses, V3 start, V3 delta, V3 *point) {
+    float fraction = 1.f;
+    int part = -1;
+    const auto ray = J(delta);
+    for (size_t meshIndex = 0; meshIndex < skin.size(); ++meshIndex) {
+        const auto &mesh = skin[meshIndex];
+        const auto &surface = poses[meshIndex];
+        if (!surface.present) continue;
+        const auto &base = surface.base;
+        std::vector<JPH::Vec3> posed;
+        posed.reserve(mesh.vertices.size());
+        std::vector<bool> visible;
+        visible.reserve(mesh.vertices.size());
+        for (const auto &vertex : mesh.vertices) {
+            V3 position{};
+            float total = 0.f;
+            bool shown = true;
+            for (unsigned i = 0; i < vertex.count; ++i) {
+                shown &= !surface.hidden[vertex.joints[i]] || vertex.weights[i] <= 0.f;
+                const auto &bone = surface.palette[vertex.joints[i]];
+                position += ((bone.origin - start) + bone.basis.Apply(vertex.position)) * vertex.weights[i];
+                total += vertex.weights[i];
+            }
+            posed.push_back(J(total > .001f ? position * (1.f / total) : (base.origin - start) + base.basis.Apply(vertex.position)));
+            visible.push_back(shown);
+        }
+        for (const auto &triangle : mesh.triangles) {
+            if (!visible[triangle.a] || !visible[triangle.b] || !visible[triangle.c]) continue;
+            const float distance = JPH::RayTriangle(JPH::Vec3::sZero(), ray, posed[triangle.a], posed[triangle.b], posed[triangle.c]);
+            if (distance < fraction) {
+                fraction = distance;
+                part = triangle.part;
+            }
+        }
+    }
+    if (part >= 0) *point = start + delta * fraction;
+    return part;
 }
 
 void Register(JPH::BodyID body, ModelPtr model, const Response &response) {

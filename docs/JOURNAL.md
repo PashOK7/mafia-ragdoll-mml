@@ -1441,3 +1441,44 @@ event on the model projectile path. See
 `../MafiaModLoader/docs/JOURNAL.md`, "Ragdoll comparison with the December
 5 installation". Experimental collision changes remain in the audit
 backup. Mafia10Fixes still runs the previously installed pair.
+
+## 2026-12-06 — Collision surface and response corrections
+
+The road vehicle's body uses its exterior triangle surfaces. The rotating
+tyres use their model-derived convex contact shapes and native rolling
+contact data. The solver receives an inertia estimate for the open
+exterior surfaces. Occupants continue to collide with the separate
+cabin.
+
+The solver calculates the human self-contact mask from the anatomical
+rest pose. Overlap during a death animation no longer disables contacts
+throughout that body's lifetime. The shared skeletal cook places the
+human and dog mass properties at the anatomical centre of mass while
+keeping the model-derived contact surface in place.
+
+Dead humans use the mesh triangles with the live bones' skin weights
+for procedural projectile hits. The forearm receives the impulse at the
+actual intersection while the event retains the palm's label. The SDK
+resolves other owners' hit filters and publishes the taken hit after
+the provider claims the projectile.
+
+The step keeps at most four collision solves per native tick and
+integrates the full tick interval. The offline fixture checks both a
+driven car and a freely moving body through six 100 ms ticks.
+
+The projectile query uses the skin palette from the most recent world
+draw. The native animator can run between that draw and native shooting.
+The mounted cap refreshes its current world transform and transfers its
+surface to the physical prop on release.
+
+Retail 1.0 and 1.2 verified both palms, police forearm contact, the Phantom
+bonnet, native seat transfer and the Clark's Motel dog. The December 5
+control and the new pair passed the lying-spine fixture after solver sleep
+and the truck fixture after seating and ground contact. The controlled
+shotgun and truck headwear cases passed on both versions. Native debris
+retained a single visible casing and the original contact sound.
+
+Mafia10Fixes loaded provider `C434372A…` with host `CA470C20…`. The
+exact-pair receipts, timing results and rollback files are recorded in
+`../MafiaModLoader/docs/JOURNAL.md`, "Ragdoll release comparison in the
+retail labs".

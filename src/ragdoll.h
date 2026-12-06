@@ -57,6 +57,7 @@ public:
     void *impactVehicle = nullptr; // keep the striking vehicle discoverable until it leaves the body's area
     bool sleeping = false;     // at rest (Jolt's sleep)
     int restWrites = 0;        // the pose written at rest so far (core's AtRest: after two, the bones are left be)
+    unsigned poseRevision = 0; // the skin is resampled after a new pose or mounted accessory is drawn
     bool shapeAtRest = false;  // its capsules given to the loader's bullets while asleep (kept there: not again)
     float sleepTimer = 0;      // time below the get-up motion threshold, including while the solver is awake
     float age = 0;

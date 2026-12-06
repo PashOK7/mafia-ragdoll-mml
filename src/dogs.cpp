@@ -479,7 +479,8 @@ bool Add(Dog &d,bool dead) {
         // The muzzle and jaw use their captured skinned pose for support.
         // Keep the segment's triangle surface for projectile queries.
         const bool posedContact=i==HeadPart && !d.headPoints.empty();
-        part.SetShape(surfaces[i] && !posedContact ? surfaces[i]->collider : anatomy);
+        part.SetShape(surfaces[i] && !posedContact
+            ? model_physics::AnatomicalContact(*surfaces[i]->collider, *anatomy) : anatomy);
         part.mPosition=Vec(jolt_world::ToJolt(centre));
         part.mRotation=Rotation(basis);
         part.mObjectLayer=jolt_world::kDynamic;

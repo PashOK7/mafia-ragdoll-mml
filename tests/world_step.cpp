@@ -246,6 +246,41 @@ static bool GroundedBodyCarTest() {
     return lift > 0 && lift < .18f && turn > 0 && turn < .32f && travel > .4f;
 }
 
+static bool VehicleSurfaceTest() {
+    using namespace JPH;
+    std::vector<std::vector<V3>> surfaces(1);
+    auto panel = [&](V3 a, V3 b, V3 c, V3 d) {
+        const V3 triangles[]{a, b, c, a, c, d};
+        surfaces[0].insert(surfaces[0].end(), std::begin(triangles), std::end(triangles));
+    };
+    // Roof, upright firewall and low hood form one connected visual.
+    panel({-.8f,1.4f,-1.2f}, {-.8f,1.4f,0}, {.8f,1.4f,0}, {.8f,1.4f,-1.2f});
+    panel({-.8f,1.4f,0}, {-.8f,.45f,0}, {.8f,.45f,0}, {.8f,1.4f,0});
+    panel({-.8f,.45f,0}, {-.8f,.45f,1.5f}, {.8f,.45f,1.5f}, {.8f,.45f,0});
+    smoke::Mover car;
+    car.kind = smoke::Mover::HULL;
+    car.key = &car;
+    car.mass = 1500.f;
+    car.c = {16, 10, 0};
+    car.ax[0] = {1,0,0}; car.ax[1] = {0,1,0}; car.ax[2] = {0,0,1};
+    car.hullParts = &surfaces;
+    car.hullExterior = 0;
+    car.hull = &surfaces[0];
+    car.hullIsTriangles = true;
+    auto &physics = jolt_world::Bodies();
+    BodyCreationSettings limb(new SphereShape(.1f), RVec3(16, 12, .5f), Quat::sIdentity(),
+                              EMotionType::Dynamic, jolt_world::kDynamic);
+    const auto body = physics.CreateAndAddBody(limb, EActivation::Activate);
+    const std::vector<smoke::Mover> movers{car};
+    for (int i = 0; i < 160; ++i) jolt_world::Step(1.f / 120.f, movers, nullptr);
+    const float height = physics.GetPosition(body).GetY() - car.c.y;
+    physics.RemoveBody(body);
+    physics.DestroyBody(body);
+    jolt_world::Step(1.f / 120.f, {}, nullptr);
+    std::printf("Hood contact: sphere centre %.3f m above car origin\n", height);
+    return std::abs(height - .55f) < .02f;
+}
+
 int main(int, char **) {
     static MmlMeshPiece input[2]{};
     static MmlShape slabs[3]{};
@@ -292,6 +327,7 @@ int main(int, char **) {
         std::puts("FAIL: both contact policies must merge coplanar faces, preserve openings and receive off-centre shots");
         return 1;
     }
+    if (!VehicleSurfaceTest()) return 1;
     if (!CabinPanelTest(false) || !CabinPanelTest(true) ||
         !CabinPanelTest(false, true) || !CabinPanelTest(true, true)) {
         std::puts("FAIL: cabin panel must return an overlapping limb inward and keep the gap open");
@@ -344,6 +380,12 @@ int main(int, char **) {
     jolt_world::System()->GetBodies(ids);
     auto id = std::find_if(ids.begin(), ids.end(), [&](const auto &v) { return jolt_world::KinematicOwner(v) == &car; });
     if (id == ids.end()) { std::puts("FAIL: missing driven car"); return 1; }
+    JPH::BodyCreationSettings freeBody(new JPH::SphereShape(.1f), JPH::RVec3(20.f, 10.f, 0.f),
+        JPH::Quat::sIdentity(), JPH::EMotionType::Dynamic, jolt_world::kDynamic);
+    freeBody.mGravityFactor = 0.f;
+    freeBody.mLinearDamping = 0.f;
+    freeBody.mLinearVelocity = JPH::Vec3(3.f, 0.f, 0.f);
+    const auto drivenID = jolt_world::Bodies().CreateAndAddBody(freeBody, JPH::EActivation::Activate);
     for (int step = 1; step <= 6; ++step) {
         car.c.x = static_cast<float>(step);
         jolt_world::Step(.100f, {car}, nullptr);
@@ -353,11 +395,18 @@ int main(int, char **) {
             return 1;
         }
     }
+    const float travelled = jolt_world::Bodies().GetPosition(drivenID).GetX() - 20.f;
+    jolt_world::Bodies().RemoveBody(drivenID);
+    jolt_world::Bodies().DestroyBody(drivenID);
+    if (std::abs(travelled - 1.8f) > .001f) {
+        std::printf("FAIL: free body travelled %.4f m over six 100 ms ticks, expected 1.8 m\n", travelled);
+        return 1;
+    }
     for (float dt : {1.f / 30, 1.f / 120})
         for (bool hinge : {false, true})
             for (float scale : {0.f, 1.f})
                 if (!SwingTest(hinge, scale, dt)) return 1;
     jolt_world::Stop();
-    std::puts("PASS: waterline is per placement and six 100 ms steps reach the native car pose");
+    std::puts("PASS: waterline is per placement and the car and free body use all six 100 ms intervals");
     return 0;
 }

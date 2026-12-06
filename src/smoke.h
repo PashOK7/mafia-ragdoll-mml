@@ -37,6 +37,7 @@ struct Mover {
     // car fills the space under its bumpers)
     const std::vector<std::vector<V3>> *hullParts = nullptr;
     const std::vector<uint64_t> *hullRevisions = nullptr; // identity of each unchanged cooked hull
+    int hullExterior = -1;        // fixed exterior, with the original outward face winding
     unsigned shapeVersion = 0;   // HULL: changes when the points change (the shape is cooked again)
     bool hullIsTriangles = false;   // HULL: `hull` is a triangle list (three points per triangle)
     const void *owner = nullptr;    // the human a body-part capsule belongs to
