@@ -1235,3 +1235,17 @@ replays. The verified binaries are installed in Mafia10Fixes. The full headwear
 replay passed in both labs, including the civil12 street shot that left the hat
 attached on the 0.1.69 baseline. The moving civil15 fixture measures its original
 forward travel requirement before the first ground contact.
+
+## 2026-12-06 — SDK controller grips
+
+Register the loader's optional `ragdoll_grip_provider` for controller clients. The ray test uses
+the physical Jolt segments and stops at native scenery or moving obstacles. Each free body can
+accept two hand constraints from one owner. The provider reports a held surface and nearby
+external contact, bounds the anchor's travel and applies a bounded requested release velocity.
+Each grip expires when tracking stops. Actor and world lifetimes invalidate its handle.
+
+The paired host and ragdoll passed 17 checks in each loader lab through the SDK test client.
+Both eye textures were received during physics motion. Client reload and intentional client fault
+returned the body to physics and a fresh client could acquire it again.
+Native Direct3D 8 in 1.0 passed another 17 checks including renderer selection. The verified
+loader and ragdoll binaries are installed in Mafia10Fixes. Its bridge launch requires elevation.

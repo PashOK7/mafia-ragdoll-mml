@@ -2624,6 +2624,34 @@ bool PedestrianMotion(bool enabled) {
 
 } // namespace
 
+int Grip(MmlMod *client, MmlRagdollGrip *request, void *) {
+    const auto live = [](const Ragdoll *body, unsigned serial) {
+        return std::any_of(g_ragdolls.begin(), g_ragdolls.end(), [body, serial](const auto &current) {
+            return current.get() == body && current->serial == serial;
+        });
+    };
+    if (request->op != MML_RAGDOLL_TRACE && request->op != MML_RAGDOLL_GRAB)
+        return jolt_ragdoll::ExternalGrip(client, request, live);
+    if (!g_cfg.enabled) return 0;
+    const V3 from = FromApi(request->from), to = FromApi(request->to);
+    const V3 delta = to - from;
+    const float length = Len(delta);
+    if (!std::isfinite(length) || length < 0.001f || length > 100.0f) return 0;
+    const float fromApi[] = {from.x, from.y, from.z}, toApi[] = {to.x, to.y, to.z};
+    MmlHit hit{};
+    float limit = 1.0f;
+    if (H->world_ray(M, fromApi, toApi, MML_WORLD_ALL | MML_WORLD_NO_PEOPLE, nullptr, &hit)) {
+        const V3 wall{hit.pos[0], hit.pos[1], hit.pos[2]};
+        limit = std::clamp(Dot(wall - from, delta) / (length * length), 0.0f, 1.0f);
+        const V3 clipped = from + delta * limit;
+        request->to = {clipped.x, clipped.y, clipped.z};
+    }
+    const int ok = jolt_ragdoll::ExternalGrip(client, request, live);
+    request->to = {to.x, to.y, to.z};
+    if (ok) request->fraction *= limit;
+    return ok;
+}
+
 void OnTransportModel(const MmlEvent &event) {
     if (event.type == MML_EVENT_TRANSPORT_SHOT) {
         if (event.transport_shot) ApplyTransportShot(*event.transport_shot);

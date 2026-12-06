@@ -7,6 +7,7 @@
 namespace core {
 
 bool Start();                         // (the mod's load) the physics modules, the hooks, the settings
+int Grip(MmlMod *client, MmlRagdollGrip *request, void *user);
 void Stop();                          // (its unload) every ragdoll dropped, the world stopped
 void Tick(float dt);                  // MISSION_TICK: after the game's world moved
 void Render();                        // RENDER_BEGIN: the bones written over the game's animation

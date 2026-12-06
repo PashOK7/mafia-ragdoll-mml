@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -122,6 +123,17 @@ const Anatomy kSpineLow{25, 15, -8, 8, {10, 6}, 180}, kSpineMid{20, 15, -15, 15,
     kAnkle{35, 20, -12, 12, {.3f, 1}, 120};
 const Anatomy kElbow{0, 145, 0, 0, {.2f, 1}, 60}, kKnee{0, 150, 0, 0, {2, 2.5f}, 200};
 
+using GripClock = std::chrono::steady_clock;
+struct HandConstraint {
+    MmlMod *client = nullptr;
+    uint32_t handle = 0;
+    int part = -1;
+    JPH::BodyID anchor;
+    JPH::Ref<JPH::PointConstraint> joint;
+    V3 target{}, localNormal{};
+    GripClock::time_point lastUpdate;
+};
+
 struct Entry {
     unsigned serial = 0;
     JPH::Ref<JPH::RagdollSettings> settings;
@@ -156,6 +168,7 @@ struct Entry {
     float reachStart = 0, deepestReach = 0, gripStart = 0, lastDepth = 0;
     float farthestPull = 0;
     bool followThrough = false;
+    HandConstraint hands[2];
 
     // Held still until the static world around it is there (after a core reload, in a part of the city just
     // reached): its parts asleep, the velocities they had kept for when it goes.
@@ -164,6 +177,7 @@ struct Entry {
     JPH::Vec3 heldV[BODIES], heldW[BODIES];
 };
 std::unordered_map<const Ragdoll *, Entry> g_entries;
+uint32_t g_nextGrip;
 unsigned g_nextGroup = 1;
 
 V3 Orth(const V3 &v, const V3 &axis) { return Norm(v - axis * Dot(v, axis), Cross(axis, std::fabs(axis.y) < 0.9f ? V3{0, 1, 0} : V3{1, 0, 0})); }
@@ -1100,6 +1114,165 @@ int ShotPart(const Ragdoll *r, const V3 &from, const V3 &delta, V3 *point) {
     return it == g_entries.end() ? -1 : articulation::ShotPart(*it->second.ragdoll,from,delta,point);
 }
 
+namespace {
+V3 GripVec(MmlVec3 v) { return {v.x, v.y, v.z}; }
+MmlVec3 GripApi(V3 v) { return {v.x, v.y, v.z}; }
+
+bool Graspable(const Entry &entry) {
+    return entry.ragdoll && !entry.holding && !entry.car && !entry.passCar && !entry.seat && !entry.grip;
+}
+
+void ReleaseHand(Entry &entry, HandConstraint &hand, const MmlVec3 *velocity = nullptr) {
+    if (!hand.handle) return;
+    auto &bodies = jolt_world::Bodies();
+    const auto body = entry.ragdoll->GetBodyID(hand.part);
+    const auto point = bodies.GetCenterOfMassTransform(body) * hand.joint->GetLocalSpacePoint2();
+    jolt_world::System()->RemoveConstraint(hand.joint);
+    hand.joint = nullptr;
+    bodies.RemoveBody(hand.anchor);
+    bodies.DestroyBody(hand.anchor);
+    hand = {};
+    if (!velocity || entry.hands[0].handle || entry.hands[1].handle) return;
+    const V3 target = GripVec(*velocity);
+    const float speed = Len(target);
+    if (!std::isfinite(speed)) return;
+    const V3 delta = target * (9.0f / std::max(speed, 9.0f)) - F(bodies.GetPointVelocity(body, point));
+    bodies.AddLinearVelocity(body, J(delta * (5.0f / std::max(Len(delta), 5.0f))));
+}
+
+void ReleaseHands(Entry &entry, MmlMod *client = nullptr) {
+    for (auto &hand : entry.hands)
+        if (!client || hand.client == client) ReleaseHand(entry, hand);
+}
+
+void ReadHand(const Ragdoll *rd, const Entry &entry, const HandConstraint &hand, MmlRagdollGrip *out) {
+    auto &bodies = jolt_world::Bodies();
+    const auto id = entry.ragdoll->GetBodyID(hand.part);
+    const auto transform = bodies.GetCenterOfMassTransform(id);
+    const auto point = transform * hand.joint->GetLocalSpacePoint2();
+    out->actor = rd->actor;
+    out->part = hand.part;
+    out->point = GripApi(jolt_world::ToWorld(F(point)));
+    out->normal = GripApi(F(bodies.GetRotation(id) * J(hand.localNormal)));
+    out->velocity = GripApi(F(bodies.GetPointVelocity(id, point)));
+    out->touching = 0;
+    out->contact_point = out->contact_normal = {};
+    if (out->op != MML_RAGDOLL_GRIP_STATE) return;
+    JPH::IgnoreMultipleBodiesFilter own;
+    for (int i = 0; i < BODIES; ++i) own.IgnoreBody(entry.ragdoll->GetBodyID(i));
+    JPH::CollideShapeSettings settings;
+    settings.mMaxSeparationDistance = 0.01f;
+    JPH::ClosestHitCollisionCollector<JPH::CollideShapeCollector> contact;
+    jolt_world::System()->GetNarrowPhaseQueryNoLock().CollideShape(
+        bodies.GetShape(id), JPH::Vec3::sReplicate(1.0f), transform, settings,
+        JPH::RVec3::sZero(), contact, {}, {}, own);
+    if (contact.HadHit()) {
+        out->touching = 1;
+        out->contact_point = GripApi(jolt_world::ToWorld(F(contact.mHit.mContactPointOn2)));
+        out->contact_normal = GripApi(F(-contact.mHit.mPenetrationAxis.NormalizedOr(JPH::Vec3::sAxisY())));
+    }
+}
+
+int TraceHand(MmlMod *client, MmlRagdollGrip *out, GripBodyLive live) {
+    const V3 from = GripVec(out->from), delta = GripVec(out->to) - from;
+    if (Dot(delta, delta) < 1e-6f) return 0;
+    const JPH::RRayCast ray{J(jolt_world::ToJolt(from)), J(delta)};
+    auto &bodies = jolt_world::Bodies();
+    Entry *best = nullptr;
+    const Ragdoll *target = nullptr;
+    int part = -1;
+    JPH::RayCastResult hit;
+    for (auto &[rd, entry] : g_entries) {
+        if (!live(rd, entry.serial) || (out->actor && rd->actor != out->actor) || !Graspable(entry)) continue;
+        for (int i = 0; i < BODIES; ++i) {
+            if (!bodies.GetTransformedShape(entry.ragdoll->GetBodyID(i)).CastRay(ray, hit)) continue;
+            best = &entry;
+            target = rd;
+            part = i;
+        }
+    }
+    if (!best) return 0;
+    const auto body = best->ragdoll->GetBodyID(part);
+    const auto point = ray.GetPointOnRay(hit.mFraction);
+    const auto normal = bodies.GetTransformedShape(body).GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, point);
+    out->actor = target->actor;
+    out->part = part;
+    out->point = GripApi(jolt_world::ToWorld(F(point)));
+    out->normal = GripApi(F(normal));
+    out->velocity = GripApi(F(bodies.GetPointVelocity(body, point)));
+    out->fraction = hit.mFraction;
+    out->touching = 0;
+    out->contact_point = out->contact_normal = {};
+    out->handle = 0;
+    if (out->op == MML_RAGDOLL_TRACE) return 1;
+
+    for (const auto &hand : best->hands)
+        if (hand.handle && hand.client != client) return 0;
+    auto free = std::find_if(std::begin(best->hands), std::end(best->hands), [](const auto &hand) { return !hand.handle; });
+    if (free == std::end(best->hands)) return 0;
+    JPH::BodyCreationSettings anchor(new JPH::EmptyShape, point, JPH::Quat::sIdentity(),
+                                     JPH::EMotionType::Kinematic, jolt_world::kKinematic);
+    const auto id = bodies.CreateAndAddBody(anchor, JPH::EActivation::Activate);
+    if (id.IsInvalid()) return 0;
+    JPH::PointConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = settings.mPoint2 = point;
+    auto *joint = static_cast<JPH::PointConstraint *>(bodies.CreateConstraint(&settings, id, body));
+    if (!joint) {
+        bodies.RemoveBody(id);
+        bodies.DestroyBody(id);
+        return 0;
+    }
+    if (++g_nextGrip == 0) ++g_nextGrip;
+    *free = {client, g_nextGrip, part, id, joint, GripVec(out->point),
+             F(bodies.GetRotation(body).Conjugated() * normal), GripClock::now()};
+    jolt_world::System()->AddConstraint(joint);
+    best->ragdoll->Activate(false);
+    out->handle = free->handle;
+    return 1;
+}
+
+void StepHands(Entry &entry, float dt) {
+    if (!entry.hands[0].handle && !entry.hands[1].handle) return;
+    if (!Graspable(entry)) { ReleaseHands(entry); return; }
+    auto &bodies = jolt_world::Bodies();
+    const auto now = GripClock::now();
+    for (auto &hand : entry.hands) {
+        if (!hand.handle) continue;
+        if (now - hand.lastUpdate > std::chrono::milliseconds(250)) { ReleaseHand(entry, hand); continue; }
+        const auto start = bodies.GetPosition(hand.anchor);
+        const V3 displacement = jolt_world::ToJolt(hand.target) - F(start);
+        const float reach = 6.0f * std::clamp(dt, 0.001f, 0.05f);
+        bodies.MoveKinematic(hand.anchor, start + J(displacement * (reach / std::max(Len(displacement), reach))),
+                             JPH::Quat::sIdentity(), std::max(dt, 0.001f));
+    }
+}
+} // namespace
+
+int ExternalGrip(MmlMod *client, MmlRagdollGrip *request, GripBodyLive live) {
+    if (!jolt_world::Running()) return 0;
+    if (request->op == MML_RAGDOLL_CANCEL_ALL || request->op == MML_RAGDOLL_CANCEL_CLIENT) {
+        for (auto &[body, entry] : g_entries) ReleaseHands(entry, client);
+        return 1;
+    }
+    if (request->op == MML_RAGDOLL_TRACE || request->op == MML_RAGDOLL_GRAB) return TraceHand(client, request, live);
+    if (!request->handle) return 0;
+    for (auto &[body, entry] : g_entries) for (auto &hand : entry.hands) {
+        if (hand.handle != request->handle || hand.client != client) continue;
+        if (!live(body, entry.serial)) { ReleaseHand(entry, hand); return 0; }
+        if (request->op == MML_RAGDOLL_MOVE) {
+            const V3 target = GripVec(request->target);
+            if (!Graspable(entry) || Len(target - hand.target) > 1.25f) { ReleaseHand(entry, hand); return 0; }
+            hand.target = target;
+            hand.lastUpdate = GripClock::now();
+        }
+        ReadHand(body, entry, hand, request);
+        if (request->op == MML_RAGDOLL_RELEASE) ReleaseHand(entry, hand, request->release_velocity);
+        return 1;
+    }
+    return 0;
+}
+
 bool CabinBlocksShot(const void *key, const V3 &from, const V3 &point, bool requireCabin) {
     auto id = jolt_world::CabinBody(key);
     if (id.IsInvalid()) return requireCabin;
@@ -1114,6 +1287,7 @@ bool CabinBlocksShot(const void *key, const V3 &from, const V3 &point, bool requ
 void Remove(Ragdoll *r) {
     auto it = g_entries.find(r);
     if (it == g_entries.end()) return;
+    ReleaseHands(it->second);
     ReleaseGrip(it->second, r);
     EndPass(it->second);
     if (it->second.seat) { jolt_world::System()->RemoveConstraint(it->second.seat); it->second.seat = nullptr; }
@@ -1123,6 +1297,7 @@ void Remove(Ragdoll *r) {
 
 void Clear() {
     for (auto &kv : g_entries) {
+        ReleaseHands(kv.second);
         ReleaseGrip(kv.second, kv.first);
         EndPass(kv.second);
         if (kv.second.seat && jolt_world::Running()) jolt_world::System()->RemoveConstraint(kv.second.seat);
@@ -1296,6 +1471,7 @@ void Step(const std::vector<Ragdoll *> &all, float dt, const std::vector<smoke::
         const Ragdoll *r = it->first;
         bool live = std::find(all.begin(), all.end(), r) != all.end() && r->serial == it->second.serial;
         if (live) { ++it; continue; }
+        ReleaseHands(it->second);
         ReleaseGrip(it->second, r);
         EndPass(it->second);
         if (it->second.seat) { jolt_world::System()->RemoveConstraint(it->second.seat); it->second.seat = nullptr; }
@@ -1363,6 +1539,7 @@ void Step(const std::vector<Ragdoll *> &all, float dt, const std::vector<smoke::
             e.ragdoll->Activate(false);
             r->velocityEdited = false;
         }
+        StepHands(e, dt);
         Muscles(r, e, dt);
         // The static world must reach wherever the body goes.
         V3 c = JoltBridge::Origin(r) + JoltBridge::B(r, PELVIS).x;

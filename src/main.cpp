@@ -185,6 +185,8 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
     };
     for (auto &c : kCommands) H->command(M, c[0], c[1], Command, const_cast<char *>(c[0]));
     if (!core::Start()) return 1;
+    if (MML_HAS(H, ragdoll_grip_provider) && !H->ragdoll_grip_provider(M, core::Grip, nullptr))
+        Warn("ragdoll grip service already has a provider");
     Log("ragdoll: loaded (game %s)", H->game_build());
     return 0;
 }
