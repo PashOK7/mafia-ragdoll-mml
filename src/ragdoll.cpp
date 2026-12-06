@@ -680,6 +680,19 @@ std::string Ragdoll::BoneCheck() const {
 }
 
 
+bool Ragdoll::PosePositionCurrent() const {
+    // Sleeping only stops the solver. The engine can still change a model's
+    // root or pelvis translation without changing any local bone rotation.
+    const auto model = mod::WorldFrame(rootFrame);
+    if (!model || Len(V3{model[12],model[13],model[14]}-rootPos)>.005f) return false;
+    const auto pelvis = mod::WorldFrame(pelvisFrame);
+    V3 offset = pelvisOffset;
+    if (driveJointPositions)
+        for (const auto &link : bones) if (link.frame == pelvisFrame) { offset = link.originLocal; break; }
+    const V3 expected = origin + body[B_PELVIS].x + Rotate(body[B_PELVIS].q,offset);
+    return pelvis && Len(V3{pelvis[12],pelvis[13],pelvis[14]}-expected)<=.008f;
+}
+
 float Ragdoll::Overwritten(const char **bone) const {
     float worst = 0;
     *bone = "";

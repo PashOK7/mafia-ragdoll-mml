@@ -208,7 +208,7 @@ ModelPtr Scale(ModelPtr model, float scale) {
     return scaled;
 }
 
-float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth) {
+float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth, V3 *normal) {
     std::array<V3, 4> footprint{};
     std::array<bool, 4> found{};
     for (V3 vertex : model.vertices) {
@@ -226,10 +226,36 @@ float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, fl
         const V3 from = point + V3{0,maxDepth,0}, to = point - V3{0,.004f,0};
         MmlHit hit{};
         if (mod::H->world_ray(mod::M, &from.x, &to.x, MML_WORLD_STATIC, nullptr, &hit) &&
-            hit.normal[1] > .5f && (hit.flags >> 24) != 31 && (hit.flags >> 24) != 44)
-            lift = std::max(lift, hit.pos[1] + .003f - point.y);
+            hit.normal[1] > .5f && (hit.flags >> 24) != 31 && (hit.flags >> 24) != 44) {
+            const float correction = hit.pos[1] + .003f - point.y;
+            if (correction <= lift) continue;
+            lift = correction;
+            if (normal) *normal = {hit.normal[0], hit.normal[1], hit.normal[2]};
+        }
     }
     return lift;
+}
+
+bool SupportOnNativeFloor(JPH::BodyID id, float maxDepth) {
+    const auto model = g_bodies.find(id.GetIndexAndSequenceNumber());
+    if (model == g_bodies.end() || model->second.model->kind != Kind::Rigid) return false;
+    auto &physics = jolt_world::Bodies();
+    if (physics.GetMotionType(id) != JPH::EMotionType::Dynamic) return false;
+    JPH::RVec3 origin;
+    JPH::Quat rotation;
+    physics.GetPositionAndRotation(id, origin, rotation);
+    V3 normal{};
+    const auto point = jolt_world::ToWorld(V(origin));
+    const float lift = NativeFloorLift(*model->second.model, rotation, point, maxDepth, &normal);
+    if (lift <= .002f) return false;
+    // Keep the visual and projectile surface at the same physical position.
+    // Remove only velocity entering the floor, retaining slide and spin.
+    const auto axis = J(normal);
+    const auto velocity = physics.GetLinearVelocity(id);
+    const float inward = velocity.Dot(axis);
+    physics.SetPosition(id, origin + JPH::Vec3(0,lift,0), JPH::EActivation::DontActivate);
+    if (inward < 0.f) physics.SetLinearVelocity(id, velocity - axis * inward);
+    return true;
 }
 
 ModelPtr RigidFrame(void *frame) {

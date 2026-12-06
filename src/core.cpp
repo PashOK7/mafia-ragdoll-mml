@@ -531,6 +531,9 @@ void WatchRagdoll(const Ragdoll *rd) {
 }
 
 void Unshape(void *actor) { H->bullet_shape(M, actor, nullptr, 0); }
+void ReleaseCorpseCollision(void *actor) {
+    if (MML_HAS(H, human_corpse_collision)) H->human_corpse_collision(M, actor, 0);
+}
 void StopHandoverPose(void *actor) {
     if (g_pull.body && g_pull.body->actor == actor) EndPullTrace("body removed");
     for (auto &entry : g_handovers) if (entry.actor == actor) entry.body = nullptr;
@@ -542,6 +545,7 @@ void Drop(void *actor) {
             StopHandoverPose(actor);
             g_ragdolls.erase(g_ragdolls.begin() + i);
             Unshape(actor);
+            ReleaseCorpseCollision(actor);
             LOG("ragdoll dropped %p", actor);
             return;
         }
@@ -549,6 +553,7 @@ void Drop(void *actor) {
 void EraseAt(size_t i) {
     StopHandoverPose(g_ragdolls[i]->actor);
     Unshape(g_ragdolls[i]->actor);
+    ReleaseCorpseCollision(g_ragdolls[i]->actor);
     g_ragdolls.erase(g_ragdolls.begin() + i);
 }
 
@@ -871,12 +876,18 @@ void KeptTick() {
 void GiveShapes() {
     MmlCapsule caps[Ragdoll::BulletShapeCount()]{};
     for (auto &r : g_ragdolls) {
-        if (!g_cfg.enabled || !g_cfg.bullets || !IsDead(r->actor)) {
+        const bool dead = IsDead(r->actor);
+        const bool modelSurface = dead && jolt_ragdoll::HasModelSurface(r.get());
+        if (!r->pedestrian && MML_HAS(H, human_corpse_collision)) {
+            const bool groundBody = g_cfg.enabled && modelSurface && !r->carExtraction && !SeatCarOf(r->actor);
+            H->human_corpse_collision(M, r->actor, groundBody ? 1 : 0);
+        }
+        if (!g_cfg.enabled || !g_cfg.bullets || !dead) {
             Unshape(r->actor);
             r->shapeAtRest = false;
             continue;
         }
-        if (jolt_ragdoll::HasModelSurface(r.get())) {
+        if (modelSurface) {
             if (!r->shapeAtRest)
                 r->shapeAtRest = H->bullet_shape(M, r->actor, nullptr, MML_BULLET_EXTERNAL_SHAPE) != 0;
             continue;
@@ -2144,7 +2155,7 @@ float SafeOverwritten(Ragdoll *r) {
 // tick's and the frame's, so the model's update has the last of its motion), then left be until it wakes or the
 // engine writes them (0.1 degrees: a write read back differs by float rounding, an animation's frame by far more).
 bool AtRest(Ragdoll *r, float overwritten) {
-    if (!r->sleeping || overwritten > 0.1f) { r->restWrites = 0; return false; }
+    if (!r->sleeping || overwritten > 0.1f || !r->PosePositionCurrent()) { r->restWrites = 0; return false; }
     if (r->restWrites >= 2) return true;
     r->restWrites++;
     return false;
@@ -3255,7 +3266,10 @@ void OnWorldReset(const char *reason) {
     ragcam::Stop();
     g_playerRisingUntil = 0;
     if (!g_ragdolls.empty()) LOG("%s: dropping %u ragdolls", reason, (unsigned)g_ragdolls.size());
-    for (auto &r : g_ragdolls) Unshape(r->actor);
+    for (auto &r : g_ragdolls) {
+        Unshape(r->actor);
+        ReleaseCorpseCollision(r->actor);
+    }
     g_ragdolls.clear();
     jolt_ragdoll::Clear();
     jolt_world::Stop();   // (the next mission's world is made around the player)

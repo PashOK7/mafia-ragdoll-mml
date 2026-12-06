@@ -1303,3 +1303,22 @@ after a shot and after a vehicle collision. The unchanged transport path passed 
 passenger fixtures, including shots blocked by the carriage floor. The final weapon and native
 prop suite passed 28 checks per build. The final installed ragdoll hash starts `1E8D109B` and
 was verified in the owner's PID 2356 on system Direct3D 8.
+
+## 2026-12-06 — Corpse and grounded weapon regression fix
+
+Keep the skin synchronized when a sleeping body's native model root or pelvis translation
+changes. With an SDK that exposes `human_corpse_collision`, ragdolls with a cooked model
+surface suppress the duplicate moving sphere on dead humans outside vehicles. The mod
+releases that suppression with its body. The player can walk across a corpse and the
+ragdoll still receives contact from walking and from loose items.
+
+Use the common model footprint to resolve shallow native floor intersections before
+publishing settled weapon poses. Keep the tangential motion and spin. The dropped-item
+preset supplies rebound and slide in the shared supported-hit response. The two game
+fixtures verified a normal throw, clearance at the lowest mesh vertex, travel of more than
+55 mm after one downward shot, and synchronization of the visible pelvis on wake.
+Both builds passed all 36 checks. The offline Jolt world fixture also passed. The checked
+mod (`9656A58B…`) was installed in Mafia10Fixes alongside the compatible SDK host.
+
+Both labs also corrected a 28 cm native translation applied to the sleeping officer and
+restored the original moving proxy on mod unload.

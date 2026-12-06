@@ -25,6 +25,7 @@ struct LooseItem {
     bool held = false;
     uint32_t releaseSequence = 0;
     unsigned ragdollContacts = 0;
+    float lastHeight = 0;
 };
 std::vector<LooseItem> g_bodies;
 std::vector<MmlDroppedItem> g_drops;
@@ -49,7 +50,10 @@ JPH::BodyID CreateBody(const MmlDroppedItem &item, const LooseItem &loose) {
     const V3 half = (Vec(item.bounds_max) - Vec(item.bounds_min)) * .5f;
     return model_physics::CreateRigid(loose.model, {.position=Vec(item.position), .rotation=Rotation(item),
         .velocity=Vec(loose.velocity), .spin=Vec(loose.spin), .mass=std::clamp(.65f + Len(half) * 4.f, .7f, 4.f),
-        .friction=.72f, .angularDamping=.28f, .layer=jolt_world::kLooseItem, .response={.contactGraceSeconds=.15f}});
+        .friction=.72f, .angularDamping=.28f, .layer=jolt_world::kLooseItem,
+        .response={.impulsePerDamage=.033f, .maxImpulse=3.f,
+                   .supportReboundPerDamage=.045f, .maxSupportRebound=2.2f,
+                   .supportSlidePerDamage=.03f, .maxSupportSlide=1.35f, .contactGraceSeconds=.15f}});
 }
 
 void Release(const LooseItem &item) {
@@ -110,7 +114,11 @@ void Prepare(const V3 &player, float dt) {
         const bool valid = mod::H->dropped_item_state(mod::M, loose.id, &item);
         if (valid && Len(Vec(item.position) - player) <= kRange + 10.f) {
             if (item.phase == MML_DROP_FLYING) return false;
-            if (loose.body.IsInvalid()) loose.body = CreateBody(item, loose);
+            if (loose.body.IsInvalid()) {
+                loose.body = CreateBody(item, loose);
+                loose.lastHeight = Vec(item.position).y;
+                loose.wasActive = true;
+            }
             if (!loose.body.IsInvalid()) {
                 FollowHand(loose, item, dt);
                 return false;
@@ -144,11 +152,16 @@ void Sync() {
         if (item.body.IsInvalid() || item.held) return false;
         const bool active = bodies.IsActive(item.body);
         if (!active && !item.wasActive) return false;
+        const auto unsolved = bodies.GetPosition(item.body);
+        const float height = jolt_world::ToWorld({unsolved.GetX(),unsolved.GetY(),unsolved.GetZ()}).y;
+        const float probe = std::clamp(.05f + item.lastHeight - height, .05f, .18f);
+        model_physics::SupportOnNativeFloor(item.body, probe);
         item.wasActive = active;
         JPH::RVec3 point;
         JPH::Quat rotation;
         bodies.GetPositionAndRotation(item.body, point, rotation);
         const V3 pos = jolt_world::ToWorld({point.GetX(), point.GetY(), point.GetZ()});
+        item.lastHeight = pos.y;
         const MmlVec3 position{pos.x, pos.y, pos.z};
         const float q[] = {rotation.GetW(), -rotation.GetX(), -rotation.GetY(), -rotation.GetZ()};
         if (mod::H->dropped_item_pose(mod::M, item.id, &position, q)) return false;

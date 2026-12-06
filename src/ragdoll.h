@@ -126,6 +126,7 @@ public:
     std::string BoneCheck() const;  // frame pose in game vs. physics, per bone
     // Largest change (degrees) the game made to our bones since the last Apply, and which bone.
     float Overwritten(const char **bone) const;
+    bool PosePositionCurrent() const;
     // Whether any frame it writes (its bones, its start pose's) is in `frames` (frames LS3D freed).
     template <class Set> bool UsesAny(const Set &frames) const {
         for (const BoneLink &b : bones) if (frames.count(b.frame)) return true;
