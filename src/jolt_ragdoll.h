@@ -22,6 +22,7 @@ namespace jolt_ragdoll {
 using LogFn = void (*)(const char *fmt, ...);
 
 void Init(LogFn log);
+void PrepareModel(void *frame);
 // The Jolt bodies for a ragdoll set up by Ragdoll::Init (its start pose and velocities). False: it stays without.
 // `seatedIn`: the car it dies sitting in. Its body then lives in the car's cabin (jolt_world kCabin: the car's own
 // triangles), held to its seat by the pelvis (a few centimetres and degrees of play), so it slumps against the

@@ -314,7 +314,7 @@ void TargetsFrom(const Ragdoll &pose, Entry &e) {
 
 // The muscles' strength now: from the moment of death (or of the impact) down to nothing.
 float Strength(const Ragdoll *r, float age) {
-    if (r->vehicleImpact) return 0;
+    if (r->vehicleImpact || r->sceneCorpse) return 0;
     float s0 = r->knockdown ? T(kKnockStrength) : T(kDeathStrength), fade = r->knockdown ? T(kKnockFade) : T(kDeathFade);
     if (age >= fade || s0 <= 0) return 0;
     float u = 1.0f - age / fade;
@@ -1353,6 +1353,19 @@ void Clear() {
     }
     g_entries.clear();
     g_models.clear();
+}
+
+void PrepareModel(void *frame) {
+    char file[512];
+    if (!MML_HAS(mod::H, frame_meshes) || !mod::H->model_file(mod::M, frame, file, sizeof file) ||
+        g_models.contains(file)) return;
+    Ragdoll::PoseSnap reference{};
+    std::string error;
+    if (!Ragdoll::ReferencePose(frame, &reference, &error)) return;
+    Ragdoll neutral;
+    neutral.Setup(reference.pts, reference.fwd, reference.rot);
+    const auto &parts = PartModels(frame, neutral);
+    if (std::ranges::none_of(parts, [](const auto &part) { return !!part; })) g_models.erase(file);
 }
 
 bool Add(Ragdoll *r, std::string *err, const void *seatedIn, const void *struckBy) {

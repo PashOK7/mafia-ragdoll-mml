@@ -11,6 +11,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <algorithm>
@@ -39,13 +40,15 @@ namespace jolt_ragdoll {
 bool OwnsBody(uint32_t) { return false; }
 }
 
-static bool ModelSurfaceTest() {
+static bool ModelSurfaceTest(model_physics::RigidContact contactType) {
     using namespace JPH;
     using namespace model_physics;
     const Surface rails{{{-1,0,-.5f},{-.4f,0,-.5f},{-.4f,0,.5f},{-1,0,.5f},
                          {.4f,0,-.5f},{1,0,-.5f},{1,0,.5f},{.4f,0,.5f}},
                         {0,2,1,0,3,2,4,6,5,4,7,6}};
-    const auto model = Cook(rails, Kind::Rigid);
+    const auto model = Cook(rails, Kind::Rigid, .004f, contactType);
+    if (!model || model->collider->GetSubType() != EShapeSubType::StaticCompound) return false;
+    if (static_cast<const StaticCompoundShape *>(model->collider.GetPtr())->GetNumSubShapes() != 2) return false;
     const auto body = CreateRigid(model, {.position={14,10,14}, .rotation=Quat::sIdentity(),
                                           .layer=jolt_world::kDynamic});
     if (body.IsInvalid()) return false;
@@ -285,8 +288,8 @@ int main(int, char **) {
     }
     std::string error;
     if (!jolt_world::Start(nullptr, {}, &error)) { std::puts(error.c_str()); return 1; }
-    if (!ModelSurfaceTest()) {
-        std::puts("FAIL: physical model must preserve its opening and receive off-centre shot impulses");
+    if (!ModelSurfaceTest(model_physics::RigidContact::Solid) || !ModelSurfaceTest(model_physics::RigidContact::Shell)) {
+        std::puts("FAIL: both contact policies must merge coplanar faces, preserve openings and receive off-centre shots");
         return 1;
     }
     if (!CabinPanelTest(false) || !CabinPanelTest(true) ||

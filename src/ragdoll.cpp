@@ -30,8 +30,12 @@ bool ReadPose(Ragdoll::PoseSnap *pose) {
     return true;
 }
 
+float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+} // namespace
+
 // Keep only the small rest skeleton; the SDK releases all parsed meshes immediately after calibration.
-bool ReferencePose(void *model, Ragdoll::PoseSnap *out, std::string *err) {
+bool Ragdoll::ReferencePose(void *model, PoseSnap *out, std::string *err) {
     static std::unordered_map<std::string, Ragdoll::PoseSnap> cache;
     char file[512]{};
     if (!mod::H->model_file(mod::M, model, file, sizeof file)) { *err = "no model file for skeleton calibration"; return false; }
@@ -58,11 +62,6 @@ bool ReferencePose(void *model, Ragdoll::PoseSnap *out, std::string *err) {
     cache.emplace(file,pose); *out=pose;
     return true;
 }
-
-float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
-
-} // namespace
-
 
 // ------------------------------------------------------------------ quaternion helpers
 
@@ -213,8 +212,16 @@ bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string 
     static const char *names[] = {"r_thigh", "r_shin", "r_foot", "l_thigh", "l_shin", "l_foot", "back1", "back2", "back3",
                                   "neck", "r_shoulder", "r_arm", "r_elbow", "r_hand", "l_shoulder", "l_arm", "l_elbow", "l_hand"};
     void **f = out->frames;
+    std::string sceneName;
     for (int i = 0; i < 18; i++) {
         f[i] = mod::H->frame_find_child(mod::M, model, names[i]);
+        if (!f[i]) {
+            // Scene-authored overrides use the placed model's name as the joint's prefix.
+            if (sceneName.empty()) {
+                if (const char *name = mod::FrameInfo(model).name) sceneName = std::string(name) + '.';
+            }
+            if (!sceneName.empty()) f[i] = mod::H->frame_find_child(mod::M, model, (sceneName + names[i]).c_str());
+        }
         if (!f[i]) { *err = std::string("joint not found: ") + names[i]; return false; }
     }
     enum { RTH, RSH, RFT, LTH, LSH, LFT, B1, B2, B3, NK, RCL, RAR, REL, RHA, LCL, LAR, LEL, LHA };
@@ -568,6 +575,10 @@ void Ragdoll::Apply() {
         for (int k = 0; k < 4; k++) l.written[k] = info.rotation[k];
         l.wrote = true;
         applied[appliedCount++] = {l.frame, w, origin + bodyOffset};
+    }
+    if (sceneCorpse) {
+        mod::H->frame_refresh(mod::M, model, 0);
+        scenePoseWritten = true;
     }
     // (the bones are written through the loader's bone_set: it updates the model once after RENDER_BEGIN's mods, as
     // LS3D's Update re-skins the mesh from its joints, and keeps the pose drawn for human_get_up)

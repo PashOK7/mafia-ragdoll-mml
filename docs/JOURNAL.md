@@ -1376,3 +1376,35 @@ The Motel Clark dog fixtures passed on both builds with `463EBA40…`.
 The stationary eight-pellet headwear case passed on final 1.0. The running case
 remains unverified because the stock pedestrian stayed at its starting node.
 The host repository's audit journal links the run logs.
+
+## 2026-12-06 — Placed corpses and impact latency
+
+The reported body near TruckB is Enemy13C2 in mise09-prejimka. Its scene object is a
+visible type-1 C_actor with a complete human rig. The scene script hides one posed
+copy and shows another. There is no C_human to emit death, and the base actor's
+alive flag remains set. The skeletal provider now adopts a visible, supported lying
+rig once its joint binding and pose stay stable across consecutive observations.
+It releases the body when the mission hides the model or takes over its pose.
+Physics uses the same visible skeleton and shot surface. A native corpse whose
+skeleton was missing during the first attempt can now retry when it is ready.
+
+Both labs loaded the shipment checkpoint and exercised the mission's visibility
+command on Enemy13C2. Hidden models stayed outside physics. The visible clone took
+an oblique native projectile, moved on the ground, released on hide and got a
+new body on its next reveal. The offline fixture passed both rigid contact policies.
+
+The grouped-impact profile found synchronous setup in HUMAN_HIT and narrow-phase
+work in Jolt's continuous casts. Nearby character models now prepare the cached
+rest geometry in small batches ahead of impact. The cooker merges convex contiguous
+shell patches without changing the triangles used for projectile hits. Headwear
+reuses the cooked shape for its model. Pedestrian impact traces stay queryable in
+memory. Enable `pedestrian_trace_to_disk` for the automatic diagnostic files.
+
+Three matched runs on 1.0 system Direct3D 8 measured peak HUMAN_HIT at 10.0–11.3 ms
+before and 5.6–5.8 ms after. Peak game-thread CPU time per frame changed from
+26.0–27.4 ms to 23.2–24.4 ms. Longest whole frames were 31.5–37.6 ms and
+28.1–31.4 ms. See the host journal for the control runs and the indexed frame data.
+
+The final DLL (`EB2EF936…`) passed all 42 item and prop checks per build and
+the headwear truck and shotgun carry checks on both warmed roads. The verified
+DLL hot-reloaded in Mafia10Fixes, where the story mission remained paused.

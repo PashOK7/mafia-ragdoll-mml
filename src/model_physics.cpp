@@ -76,6 +76,103 @@ void AddShellPoints(std::vector<V3> &points, const Face &face, float thickness) 
     }
 }
 
+using PlanePoint = std::array<double, 2>;
+
+double ProjectedHullArea(std::vector<PlanePoint> points) {
+    std::sort(points.begin(), points.end());
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+    if (points.size() < 3) return 0;
+    std::vector<PlanePoint> hull;
+    auto turn = [](PlanePoint a, PlanePoint b, PlanePoint c) {
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    };
+    auto append = [&](PlanePoint p, size_t minimum) {
+        while (hull.size() >= minimum && turn(hull[hull.size() - 2], hull.back(), p) <= 0.) hull.pop_back();
+        hull.push_back(p);
+    };
+    for (const auto point : points) append(point, 2);
+    const size_t upper = hull.size() + 1;
+    for (size_t i = points.size() - 1; i > 0; --i) append(points[i - 1], upper);
+    double area = 0.;
+    for (size_t i = 1; i < hull.size(); ++i)
+        area += turn({}, hull[i - 1], hull[i]);
+    return area * .5;
+}
+
+void CookShellParts(std::span<const Face> faces, float thickness, JPH::StaticCompoundShapeSettings &parts) {
+    // Merge adjacent, near-planar triangles only when their projected union fills
+    // its convex outline. This keeps holes, the open underside and concave edges.
+    // A shell needs CCD even at modest speeds. Every prism removed saves that
+    // narrow-phase work as well as a separate contact manifold.
+    using VertexKey = std::array<float, 3>;
+    using Edge = std::array<VertexKey, 2>;
+    std::map<Edge, std::vector<size_t>> edges;
+    for (size_t index = 0; index < faces.size(); ++index) {
+        const auto &face = faces[index];
+        for (size_t j = 0; j < face.size(); ++j) {
+            const auto a = face[j], b = face[(j + 1) % face.size()];
+            Edge edge{{{a.x, a.y, a.z}, {b.x, b.y, b.z}}};
+            if (edge[1] < edge[0]) std::swap(edge[0], edge[1]);
+            edges[edge].push_back(index);
+        }
+    }
+    std::vector<std::vector<size_t>> adjacent(faces.size());
+    for (const auto &[_, members] : edges) {
+        if (members.size() != 2) continue;
+        adjacent[members[0]].push_back(members[1]);
+        adjacent[members[1]].push_back(members[0]);
+    }
+    std::vector<bool> used(faces.size());
+    for (size_t seed = 0; seed < faces.size(); ++seed) {
+        if (used[seed]) continue;
+        const auto &first = faces[seed];
+        const auto tangent = Norm(first[1] - first[0]);
+        const auto cross = Cross(first[1] - first[0], first[2] - first[0]);
+        const auto normal = Norm(cross);
+        const auto bitangent = Cross(normal, tangent);
+        auto project = [&](const Face &face, std::vector<PlanePoint> &points) {
+            for (const auto p : face) points.push_back({Dot(p - first[0], tangent), Dot(p - first[0], bitangent)});
+        };
+        std::vector<PlanePoint> projection;
+        project(first, projection);
+        double area = Len(cross) * .5;
+        std::vector<V3> shell;
+        AddShellPoints(shell, first, thickness);
+        std::vector<size_t> patch{seed};
+        used[seed] = true;
+        for (size_t member = 0; member < patch.size(); ++member) {
+            for (const auto index : adjacent[patch[member]]) {
+                if (used[index] || patch.size() >= 32) continue;
+                const auto &face = faces[index];
+                const auto faceCross = Cross(face[1] - face[0], face[2] - face[0]);
+                if (Dot(Norm(faceCross), normal) < .98f ||
+                    std::ranges::any_of(face, [&](V3 p) { return std::abs(Dot(p - first[0], normal)) > thickness * .25f; }))
+                    continue;
+                const double combined = area + Dot(faceCross, normal) * .5;
+                project(face, projection);
+                if (std::abs(ProjectedHullArea(projection) - combined) > combined * .0005) {
+                    projection.resize(projection.size() - face.size());
+                    continue;
+                }
+                area = combined;
+                used[index] = true;
+                patch.push_back(index);
+                AddShellPoints(shell, face, thickness);
+            }
+        }
+        if (const auto shape = Hull(shell, 0.f)) {
+            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
+        } else {
+            for (const auto index : patch) {
+                shell.clear();
+                AddShellPoints(shell, faces[index], thickness);
+                if (const auto prism = Hull(shell, 0.f))
+                    parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), prism);
+            }
+        }
+    }
+}
+
 void FitSolidParts(std::span<const Face> faces, std::span<size_t> indices, float thickness,
                    JPH::StaticCompoundShapeSettings &parts) {
     std::vector<V3> points;
@@ -122,14 +219,7 @@ void FitSolidParts(std::span<const Face> faces, std::span<size_t> indices, float
 void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
                     JPH::StaticCompoundShapeSettings &parts) {
     if (contact == RigidContact::Shell) {
-        std::vector<V3> points;
-        points.reserve(6);
-        for (const auto &face : faces) {
-            points.clear();
-            AddShellPoints(points, face, thickness);
-            if (const auto shape = Hull(points, 0.f))
-                parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
-        }
+        CookShellParts(faces, thickness, parts);
         return;
     }
     // Weld across material seams. Disconnected panels keep their openings

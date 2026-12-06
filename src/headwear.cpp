@@ -43,6 +43,7 @@ const char *candidates =
 struct HatModel {
     V3 dimensions{};
     hats::PropMesh mesh;
+    model_physics::ModelPtr collision;
 };
 std::unordered_map<std::string,HatModel> ready;
 bool prepared = false;
@@ -125,11 +126,13 @@ bool ShapeClear(const JPH::Shape *shape,JPH::QuatArg rotation,V3 position,
     return !hits.HadHit() || hits.mHit.mPenetrationDepth<=.002f;
 }
 
-model_physics::ModelPtr Cook(const HatModel &model,float scale) {
+model_physics::ModelPtr Cook(HatModel &model,float scale) {
+    if (model.collision) return model_physics::Scale(model.collision, scale);
     model_physics::Surface surface;
-    for (V3 v : model.mesh.vertices) surface.vertices.push_back(v * scale);
+    surface.vertices = model.mesh.vertices;
     surface.indices.assign(model.mesh.indices.begin(), model.mesh.indices.end());
-    return model_physics::Cook(surface, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
+    model.collision = model_physics::Cook(surface, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
+    return model_physics::Scale(model.collision, scale);
 }
 
 void Remove(const FallenHat &hat) {

@@ -36,12 +36,14 @@ public:
 
     inline static unsigned serials = 0;
     unsigned serial = ++serials;   // unique per ragdoll (a new one may take a dropped one's address)
-    void *actor = nullptr;     // identity: a C_human, or a traffic pedestrian element (not an actor)
+    void *actor = nullptr;     // identity: a human, a placed actor or a traffic pedestrian element
     void *model = nullptr;     // the model frame whose skeleton is driven
     bool headwearChecked = false;
     void *headwearFrame = nullptr;
     HatFit hatFit;
     bool pedestrian = false;   // `actor` is a pedestrian manager element
+    bool sceneCorpse = false;  // the scene supplies a stationary pose, with no human life cycle
+    bool scenePoseWritten = false;
     bool carExtraction = false; // follow the puller's track, which outlasts the victim's track
     uint32_t keyVtable = 0;    // the actor's vtable when the ragdoll started (detects a reused address)
     bool puppet = false;       // started by command on a living human (no death)
@@ -72,6 +74,7 @@ public:
         bool SameBinding(const PoseSnap &other) const;
     };
     static bool Snapshot(void *model, const V3 *dir, PoseSnap *out, std::string *err);
+    static bool ReferencePose(void *model, PoseSnap *out, std::string *err);
     // Bind to the freshly resolved frames in live. An earlier pose can supply the initial transforms.
     bool Init(void *key, void *model, const PoseSnap &live, std::string *err, const PoseSnap *start = nullptr);
     // Closest point of the body to a line (a bullet's path), world.

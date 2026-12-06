@@ -73,11 +73,14 @@ struct Config {
     float radius = 0.3f;          // m: the parts this close to a blow share the rest
     float remember = 0.3f;        // s: bullets in someone alive given to his body if he dies within this
     bool draw = false;            // the bodies drawn (debug)
+    bool traceToDisk = false;     // optional export of the pedestrian contact diagnostics
     bool blastKnockdown = true;   // use physics for Tommy's native heavy blast fall
     float blast = 1.0f;           // the blast's push times this (a grenade's 400 of force: 12 m/s at its centre)
 } g_cfg;
 
 std::vector<std::unique_ptr<Ragdoll>> g_ragdolls;
+constexpr int kPlacedModelActor = 1;   // a scene2 C_actor with no human health or animation controller
+constexpr unsigned kModelFrame = 9;
 unsigned g_tick;
 DWORD g_playerRisingUntil;   // the player gets up (human_get_up) until then, or 0
 float g_lastDt = 1.0f / 60.0f;
@@ -485,6 +488,7 @@ void TracePedestrian(CarHandover &entry, TrajectoryStage stage, uint64_t now) {
 
 unsigned g_lastSavedTrajectory;
 void PersistTrajectory(CarHandover &entry) {
+    if (!g_cfg.traceToDisk) return;
     if (entry.firstJump && !entry.savedJump) {
         entry.savedJump = true;
         if (!SaveTrajectory(entry, "pedestrian-jump.json")) LOG("pedestrian %p: could not save jump trace", entry.actor);
@@ -515,9 +519,11 @@ void TracePedestrians(TrajectoryStage stage) {
 // the frames LS3D frees (frame_watch): forgotten at the next tick or frame, before anything of ours reads them
 std::unordered_set<void *> g_freed;
 std::unordered_set<void *> g_watched;
+std::unordered_set<void *> g_preparedModels;
 void FrameGone(void *frame, void *) {
     g_freed.insert(frame);
     g_watched.erase(frame);
+    g_preparedModels.erase(frame);
     for (auto &entry : g_handovers) {
         if (entry.model == frame || entry.pelvisFrame == frame) entry.traceEnded = true;
     }
@@ -583,6 +589,16 @@ void Purge(std::span<Ragdoll *const> rebound = {}) {
 // to a new pedestrian: the game's again.
 bool AliveAgain(const Ragdoll *rd) {
     if (rd->puppet) return false;
+    if (rd->sceneCorpse) {
+        const auto actor = ActorInfo(rd->actor);
+        if (actor.kind != kPlacedModelActor || actor.frame != rd->Model() ||
+            H->frame_is_on(M, actor.frame) != 1) return true;
+        if (!rd->scenePoseWritten) return false;
+        const auto root = WorldFrame(rd->Frames()[19]);
+        const char *bone = nullptr;
+        return !root || Len(V3{root[12], root[13], root[14]} - rd->rootPos) > .02f ||
+               !rd->PosePositionCurrent() || rd->Overwritten(&bone) > .5f;
+    }
     if (rd->pedestrian) {
         const auto ped = PedestrianInfo(rd->actor).ped;
         return !IsPed(rd->actor) || !ped.spawned || ped.alive;
@@ -876,9 +892,9 @@ void KeptTick() {
 void GiveShapes() {
     MmlCapsule caps[Ragdoll::BulletShapeCount()]{};
     for (auto &r : g_ragdolls) {
-        const bool dead = IsDead(r->actor);
+        const bool dead = r->sceneCorpse || IsDead(r->actor);
         const bool modelSurface = dead && jolt_ragdoll::HasModelSurface(r.get());
-        if (!r->pedestrian && MML_HAS(H, human_corpse_collision)) {
+        if (!r->pedestrian && !r->sceneCorpse && MML_HAS(H, human_corpse_collision)) {
             const bool groundBody = g_cfg.enabled && modelSurface && !r->carExtraction && !SeatCarOf(r->actor);
             H->human_corpse_collision(M, r->actor, groundBody ? 1 : 0);
         }
@@ -1380,7 +1396,7 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
     const V3 from = FromApi(segment->from), axis = FromApi(segment->direction), origin = FromApi(segment->origin);
     float limit = segment->limit;
     for (const auto &body : g_ragdolls) {
-        if (!jolt_ragdoll::HasModelSurface(body.get()) || !IsDead(body->actor)) continue;
+        if (!jolt_ragdoll::HasModelSurface(body.get()) || (!body->sceneCorpse && !IsDead(body->actor))) continue;
         const auto offset = body->Center() - from;
         if (Len(offset - axis * std::clamp(Dot(offset, axis), 0.f, limit)) > 2.f) continue;
         V3 point;
@@ -2161,15 +2177,84 @@ bool AtRest(Ragdoll *r, float overwritten) {
     return false;
 }
 
+// Scene scripts can reveal a posed copy of a corpse instead of killing a C_human. Require a
+// complete lying skeleton, ground support and a stable pose across two observations. Generic
+// actors are still owned by the scene: a hide, replacement or new scripted pose returns control.
+std::unordered_map<void *, Ragdoll::PoseSnap> g_sceneCorpsePoses;
+std::vector<void *> g_sceneModels;
+ULONGLONG g_nextSceneCorpseScan = 0;
+ULONGLONG g_nextModelPreparation = 0;
+
+void AdoptSceneCorpses(const V3 &position) {
+    const auto now = GetTickCount64();
+    if (now < g_nextSceneCorpseScan || !jolt_world::Running()) return;
+    g_nextSceneCorpseScan = now + 250;
+    g_sceneModels.resize(std::max<size_t>(64, g_sceneModels.capacity()));
+    int count = H->world_near(M, &position.x, g_cfg.trackRadius, kPlacedModelActor,
+                              g_sceneModels.data(), static_cast<int>(g_sceneModels.size()));
+    if (count > static_cast<int>(g_sceneModels.size())) {
+        g_sceneModels.resize(count);
+        count = H->world_near(M, &position.x, g_cfg.trackRadius, kPlacedModelActor,
+                              g_sceneModels.data(), count);
+    }
+    decltype(g_sceneCorpsePoses) next;
+    for (int i = 0; i < std::min(count, static_cast<int>(g_sceneModels.size())); ++i) {
+        void *actor = g_sceneModels[i];
+        if (Find(actor)) continue;
+        const auto state = ActorInfo(actor);
+        if (state.kind != kPlacedModelActor || !state.frame || FrameInfo(state.frame).type != kModelFrame ||
+            H->frame_is_on(M, state.frame) != 1) continue;
+        Ragdoll::PoseSnap pose{};
+        std::string error;
+        if (!Ragdoll::Snapshot(state.frame, nullptr, &pose, &error)) continue;
+        const V3 pelvis = pose.pts[Ragdoll::PELVIS];
+        const V3 spine = pose.pts[Ragdoll::NECK] - pelvis;
+        if (Len(spine) < .25f || std::abs(Norm(spine).y) > .60f) continue;
+        const auto from = pelvis + V3{0,.10f,0}, to = pelvis - V3{0,.48f,0};
+        MmlHit floor{};
+        if (!H->world_ray(M, &from.x, &to.x, MML_WORLD_STATIC, actor, &floor) || floor.normal[1] < .45f)
+            continue;
+
+        const auto before = g_sceneCorpsePoses.find(actor);
+        bool stable = before != g_sceneCorpsePoses.end() && before->second.SameBinding(pose);
+        if (stable) {
+            for (int joint = 0; joint < 20; ++joint) {
+                if (Len(before->second.org[joint] - pose.org[joint]) > .004f ||
+                    Dot(before->second.rot[joint].r[1], pose.rot[joint].r[1]) < .9999f ||
+                    Dot(before->second.rot[joint].r[2], pose.rot[joint].r[2]) < .9999f) {
+                    stable = false;
+                    break;
+                }
+            }
+        }
+        next.emplace(actor, pose);
+        if (!stable) continue;
+        auto body = std::make_unique<Ragdoll>();
+        body->sceneCorpse = true;
+        body->keyVtable = state.class_token;
+        if (!body->Init(actor, state.frame, pose, &error) || !jolt_ragdoll::Add(body.get(), &error)) continue;
+        WatchRagdoll(body.get());
+        LOG("scene corpse %p (%s) adopted", actor, FrameInfo(state.frame).name);
+        g_ragdolls.push_back(std::move(body));
+        next.erase(actor);
+    }
+    g_sceneCorpsePoses.swap(next);
+}
+
 // ---- every tick: the poses of the people near the player remembered, and the deaths caught (people die through
 // many paths: a hit, a fall, a script, the water; a ragdoll starts whenever the alive flag drops, a hit only adds its
 // push)
-std::unordered_set<void *> g_failed;   // bodies a ragdoll could not start on (until they live again)
+struct AdoptionRetry { void *model; ULONGLONG time; };
+std::unordered_map<void *, AdoptionRetry> g_failed;
 void TrackPoses(float dt) {
     std::erase_if(g_beforeHumanHit, [](const auto &entry) { return entry.second.tick != g_tick; });
     void *pl = PlayerActor();
     if (!pl) return;
     V3 pp = WorldPosition(pl);
+    AdoptSceneCorpses(pp);
+    const auto now = GetTickCount64();
+    void *prepare = nullptr;
+    float prepareDistance = 35.f * 35.f;
     std::vector<void *> actors;
     for (void *h : g_humanList) actors.push_back(h);
     for (const MmlPedestrian &p : g_pedList) if (p.model && p.spawned) actors.push_back(p.element);
@@ -2185,10 +2270,20 @@ void TrackPoses(float dt) {
         if (h != pl && Dot(d, d) > r2) continue;
         if (alive) g_failed.erase(h);
         // every dead body near the player is a ragdoll, however it died: a corpse is never left frozen in its last pose
-        if (!alive && g_cfg.enabled && !Find(h) && !g_failed.count(h) && (ped || !BeingPulledFromCar(h))) {
+        if (!alive && g_cfg.enabled && !Find(h) && (ped || !BeingPulledFromCar(h))) {
+            const auto retry = g_failed.find(h);
+            void *model = ModelOf(h);
+            if (retry != g_failed.end() && retry->second.model == model && now < retry->second.time) continue;
             std::string err;
-            if (Start(h, false, &err)) LOG("dead body %p adopted", h);
-            else { LOG("dead body %p not adopted: %s", h, err.c_str()); g_failed.insert(h); }
+            if (Start(h, false, &err)) {
+                g_failed.erase(h);
+                LOG("dead body %p adopted", h);
+            } else {
+                if (retry == g_failed.end() || retry->second.model != model)
+                    LOG("dead body %p not adopted yet: %s", h, err.c_str());
+                g_failed.insert_or_assign(h, AdoptionRetry{model, now + 1000});
+            }
+            continue;
         }
         if (Find(h)) continue;
         Ragdoll::PoseSnap snap;
@@ -2227,6 +2322,18 @@ void TrackPoses(float dt) {
         ph.count = std::min(ph.count + 1, 2);
         ph.seen = g_tick;
         Watch(model);
+        const float distance = Dot(d, d);
+        if (now >= g_nextModelPreparation && distance < prepareDistance && !g_preparedModels.contains(model)) {
+            prepare = model;
+            prepareDistance = distance;
+        }
+    }
+    // Prepare at most one nearby rig in this pass. Hits still use the same
+    // synchronous cache-miss path if a character enters combat immediately.
+    if (prepare && jolt_world::Running()) {
+        g_nextModelPreparation = now + 100;
+        g_preparedModels.insert(prepare);
+        jolt_ragdoll::PrepareModel(prepare);
     }
     for (auto it = g_poses.begin(); it != g_poses.end();) it = g_tick - it->second.seen > 2 ? g_poses.erase(it) : std::next(it);
 }
@@ -2393,7 +2500,8 @@ void TickBody(float dt) {
             EraseAt(i);
             continue;
         }
-        if (!rd->pedestrian && IsDead(rd->actor) && (rd->carExtraction || BeingPulledFromCar(rd->actor))) {
+        if (!rd->pedestrian && !rd->sceneCorpse && IsDead(rd->actor) &&
+            (rd->carExtraction || BeingPulledFromCar(rd->actor))) {
             void *player = PlayerActor();
             const int clip = HumanMotionOf(player).clip;
             const bool pulling = clip == 306 || clip == 307;
@@ -3018,7 +3126,9 @@ void OnHit(const MmlEvent &ev) {
         }
     }
     if (!g_cfg.enabled) return;
-    ListPeople();   // (a hit between ticks: the pedestrians as they are)
+    // The impact observer has already captured traffic pedestrians for native
+    // car hits. Refresh only if this event introduces a new pedestrian.
+    if (ev.type == MML_EVENT_PEDESTRIAN_HIT && !IsPed(human)) ListPeople();
     bool hasPos = Len(pos) > 1e-3f;
     bool bullet = type == 0 && !car;
     const HitStrength &strength = bullet ? g_cfg.shot : kOtherHit;
@@ -3208,6 +3318,7 @@ void OnActorDestroyed(void *actor) {
     g_poses.erase(actor);
     g_beforeHumanHit.erase(actor);
     g_lastDrawn.erase(actor);
+    g_sceneCorpsePoses.erase(actor);
     g_isHuman.erase(actor);
     g_failed.erase(actor);
     vehicles::Forget(actor);
@@ -3285,6 +3396,10 @@ void OnWorldReset(const char *reason) {
     g_lastDrawn.clear();
     g_isHuman.clear();
     g_failed.clear();
+    g_sceneCorpsePoses.clear();
+    g_nextSceneCorpseScan = 0;
+    g_preparedModels.clear();
+    g_nextModelPreparation = 0;
     g_carTracks.clear();
     for (auto &entry : g_handovers) entry = {};
     g_handoverCount = 0;
@@ -3333,6 +3448,7 @@ void Settings() {
     g_cfg.shot.maxImpulse = num("bullet_most", d.shot.maxImpulse);
     g_cfg.remember = num("bullet_remember", d.remember);
     g_cfg.draw = flag("debug_draw", d.draw);
+    g_cfg.traceToDisk = flag("pedestrian_trace_to_disk", d.traceToDisk);
     g_cfg.blastKnockdown = flag("blast_knockdown", d.blastKnockdown);
     g_cfg.blast = num("blast_push", d.blast);
     ragcam::Settings();
@@ -3433,9 +3549,10 @@ std::string State() {
         float fastest = 0;
         for (int b = 0; b < Ragdoll::BodyCount(); b++) fastest = std::max(fastest, Len(r->BodyVel(b)));
         V3 ch = r->BodyPos(Ragdoll::B_CHEST), hd = r->BodyPos(Ragdoll::B_HEAD);
-        list += Fmt("%s{\"actor\":\"0x%08X\",\"body_serial\":%u,\"pedestrian\":%s,\"knockdown\":%s,\"puppet\":%s,\"sleeping\":%s,\"vehicle_impact\":%s,\"age\":%.2f,"
+        list += Fmt("%s{\"actor\":\"0x%08X\",\"body_serial\":%u,\"pedestrian\":%s,\"scene_corpse\":%s,\"knockdown\":%s,\"puppet\":%s,\"sleeping\":%s,\"vehicle_impact\":%s,\"age\":%.2f,"
                     "\"pelvis\":[%.3f,%.3f,%.3f],\"chest\":[%.3f,%.3f,%.3f],\"head\":[%.3f,%.3f,%.3f],\"fastest_part\":%.4f,\"quiet_s\":%.3f,\"grip_distance\":%.4f,\"model_geometry\":%s}",
                     list.empty() ? "" : ",", (unsigned)(uintptr_t)r->actor, r->serial, r->pedestrian ? "true" : "false",
+                    r->sceneCorpse ? "true" : "false",
                     r->knockdown ? "true" : "false",
                     r->puppet ? "true" : "false", r->sleeping ? "true" : "false", r->vehicleImpact ? "true" : "false", r->age, p.x, p.y, p.z, ch.x, ch.y, ch.z,
                     hd.x, hd.y, hd.z, fastest, r->sleepTimer, jolt_ragdoll::GripDistance(r.get()),
