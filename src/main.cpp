@@ -6,6 +6,7 @@
 // Commands (the bridge's `ragdoll.<name>`): state, start {actor | pedestrian}, drop {actor | pedestrian}, jolt, knock,
 // camera.
 #include <windows.h>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -45,6 +46,44 @@ void Reply(MmlReply *r, const std::string &text) { H->reply_append(r, text.c_str
 using namespace mod;
 
 namespace {
+
+constexpr const char *kCasingCubeKey = "Ctrl+Shift+F9";
+
+void SpawnCasingCube(void *) {
+    if (H->mission_state() != MML_MISSION_RUNNING) return;
+    float eye[3], look[3], side[3];
+    if (!H->camera_ray(M, 400.f, 300.f, eye, look) || !H->camera_ray(M, 600.f, 300.f, eye, side)) {
+        Warn("casing cube: no world camera");
+        return;
+    }
+
+    const V3 forward{look[0], look[1], look[2]};
+    const V3 sideRay{side[0], side[1], side[2]};
+    const V3 right = Norm(sideRay - forward * Dot(sideRay, forward), {});
+    if (Len(right) == 0.f) return;
+    const V3 up = Cross(forward, right);
+    const V3 centre = V3{eye[0], eye[1], eye[2]} + forward;
+
+    constexpr int sideCells = 4;
+    constexpr int halfCells = sideCells * sideCells * sideCells / 2;
+    // Leave room for the original brass casing at the edges of the 20 cm cube.
+    constexpr float coordinates[sideCells] = {-.082f, -.082f / 3.f, .082f / 3.f, .082f};
+    std::array<MmlVec3, 50> positions;
+    for (int i = 0; i < static_cast<int>(positions.size()) / 2; ++i) {
+        // A stride coprime to halfCells spreads the occupied pairs through all four layers.
+        const int cell = (i * 13) % halfCells;
+        const V3 offset = right * coordinates[cell % sideCells]
+                        + up * coordinates[(cell / sideCells) % sideCells]
+                        + forward * coordinates[cell / (sideCells * sideCells)];
+        positions[2*i] = ToApi(centre + offset);
+        positions[2*i + 1] = ToApi(centre - offset);
+    }
+    if (!H->prop_spawn_casings(M, positions.data(), static_cast<int>(positions.size()))) {
+        Warn("casing cube: the debris provider could not create the batch here");
+        return;
+    }
+    Log("casing cube: 50 brass casings at %.4f, %.4f, %.4f", centre.x, centre.y, centre.z);
+}
 
 void OnEvent(const MmlEvent *ev, void *) {
     const bool loading = H->mission_state() == MML_MISSION_LOADING;
@@ -193,6 +232,9 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
     if (!core::Start()) return 1;
     if (MML_HAS(H, ragdoll_grip_provider) && !H->ragdoll_grip_provider(M, core::Grip, nullptr))
         Warn("ragdoll grip service already has a provider");
+    if (MML_HAS(H, prop_spawn_casings) && H->prop_spawn_casings && H->camera_ray &&
+        !H->hotkey(M, kCasingCubeKey, SpawnCasingCube, nullptr))
+        Warn("could not register the casing cube hotkey %s", kCasingCubeKey);
     Log("ragdoll: loaded (game %s)", H->game_build());
     return 0;
 }

@@ -1534,3 +1534,12 @@ Both retail labs passed the real ejection, native pellet and ten-pellet
 spread, casing-to-casing collision, rolling and rest checks. The exact
 December 5-derived build was verified in Mafia10Fixes as generation 2 of
 PID 13704. [Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--cylinder-contacts-and-projectiles-for-casings).
+
+## 2026-12-07 — Casing cube hotkey
+
+Ctrl+Shift+F9 places 50 brass casings in a 20 cm cube a metre ahead of the
+drawn camera. The hotkey uses the loader's batch API and the existing
+cylinder provider. Both retail labs verified the keyboard shortcut, a
+second upward-facing spawn and the shared debris cap. The tested host and
+provider were installed together in Mafia10Fixes.
+[Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--camera-relative-casing-cube-hotkey).
