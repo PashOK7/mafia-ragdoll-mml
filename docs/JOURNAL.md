@@ -1606,3 +1606,17 @@ The world-step fixture reproduces the missed contacts with a model-cooked
 road vehicle at 23 and 35 m/s, a kinematic rail vehicle, and a vehicle
 rotating in place. The off-path body remains stationary.
 [Live checks and measurements](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--loose-rigid-contacts-with-moving-vehicles).
+
+## 2026-12-07 — Native walking and impact audio for rigid props
+
+The model provider answers Tommy's native walking queries using the same rigid
+colliders used for scenery and ragdolls. Only SDK props and adopted native scene
+objects participate. The walking reaction uses the actual contact point and the
+body's effective mass. A lighter body can move, and a heavy body stays solid
+under the game's ordinary walking and support checks.
+
+The provider submits each frame's strongest new impact to the host. This path
+is shared by dropped inventory, props, fragments and weapon debris. The host
+selects the native sound and tracks the voices. Both builds passed the walking
+and fall-audio fixtures and the world-step regression suite passed offline.
+[Runtime evidence](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--native-walking-and-impact-audio-for-rigid-props).

@@ -77,6 +77,7 @@ std::string ReadyReport(const V3 &lo, const V3 &hi);   // why StaticReady says w
 // overlap pushes together are at most `maxForce` N per person; incoming dynamic momentum is separate.
 // maxForce <= 0: hard contacts.
 void SetPersonPush(float maxForce, float mass);
+void QueueWalkPush(JPH::BodyID body, const void *player, V3 point, V3 outward, V3 velocity);
 // A body being carried cannot knock its own holder over with the motion the holder gives it.
 void SetHolder(const void *ragdoll, const void *person);
 void ReleaseHolder(const void *ragdoll); // restore holder contacts after the pair separates

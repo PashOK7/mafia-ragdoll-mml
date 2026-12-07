@@ -13,6 +13,8 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
@@ -46,8 +48,14 @@ struct Body {
     std::chrono::steady_clock::time_point created;
     unsigned shots = 0;
     float lastShotImpulse = 0.f;
+    void *impactFrame = nullptr;
+    V3 impactPoint{}, impactNormal{};
+    float impactSpeed = 0.f;
+    std::chrono::steady_clock::time_point lastImpact{};
+    unsigned impactSounds = 0;
 };
 std::unordered_map<uint32_t, Body> g_bodies;
+std::vector<uint32_t> g_pendingImpacts;
 struct Push { V3 impulse, point; };
 struct Prop {
     ModelPtr model;
@@ -61,13 +69,15 @@ struct Prop {
     uint32_t flags = 0;
     V3 previousLow{};
     bool groundCrossingReported = false;
+    unsigned walkContacts = 0;
 };
 std::unordered_map<void *, Prop> g_props;
+std::unordered_map<uint32_t, void *> g_walkProps;
+bool (*g_walkFilter)(void *);
 std::unordered_set<const void *> g_propVisuals;
 struct PropContact {
     void *frame;
-    V3 point{}, normal{}, support{};
-    float speed = 0.f;
+    V3 support{};
     unsigned casingContacts = 0, rollingSteps = 0;
     V3 previous{}, vehicleNormal{};
     const void *vehicle = nullptr;
@@ -740,7 +750,10 @@ JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body) {
     settings.mLinearDamping = body.linearDamping;
     settings.mAngularDamping = body.angularDamping;
     const auto id = jolt_world::Bodies().CreateAndAddBody(settings, JPH::EActivation::Activate);
-    if (!id.IsInvalid()) Register(id, std::move(model), body.response);
+    if (!id.IsInvalid()) {
+        Register(id, std::move(model), body.response);
+        g_bodies.at(id.GetIndexAndSequenceNumber()).impactFrame = body.impactFrame;
+    }
     return id;
 }
 
@@ -847,19 +860,67 @@ unsigned Blast(V3 centre, float reach, float speed, float lift) {
 namespace {
 void RemoveProp(Prop &prop) {
     g_propContacts.erase(prop.body.GetIndexAndSequenceNumber());
+    g_walkProps.erase(prop.body.GetIndexAndSequenceNumber());
     DestroyRigid(prop.body);
     for (void *visual : prop.visuals) g_propVisuals.erase(visual);
+}
+
+int SweepWalk(MmlPropWalkContact &walk) {
+    if (g_walkProps.empty() || !g_walkFilter || !g_walkFilter(walk.player) || !jolt_world::Running()) return 0;
+    struct WalkProps final : JPH::BodyFilter {
+        bool ShouldCollide(const JPH::BodyID &id) const override {
+            return g_walkProps.contains(id.GetIndexAndSequenceNumber());
+        }
+    } filter;
+    const auto delta = J(mod::FromApi(walk.delta));
+    struct NearestApproach final : JPH::CastShapeCollector {
+        explicit NearestApproach(JPH::Vec3Arg delta, float limit) : direction(delta) { UpdateEarlyOutFraction(limit); }
+        void AddHit(const JPH::ShapeCastResult &hit) override {
+            const auto normal = (-hit.mPenetrationAxis).NormalizedOr(JPH::Vec3::sZero());
+            if (hit.mFraction >= GetEarlyOutFraction() || normal.Dot(direction) >= 0.f) return;
+            result = hit;
+            outward = normal;
+            UpdateEarlyOutFraction(hit.mFraction);
+        }
+        JPH::Vec3 direction, outward;
+        JPH::ShapeCastResult result;
+    } nearest(delta, walk.fraction);
+    const auto start = J(jolt_world::ToJolt(mod::FromApi(walk.from)));
+    JPH::SphereShape sphere(walk.radius);
+    const JPH::RShapeCast cast(&sphere, JPH::Vec3::sOne(), JPH::RMat44::sTranslation(start), delta);
+    JPH::ShapeCastSettings settings;
+    settings.mUseShrunkenShapeAndConvexRadius = true;
+    settings.mReturnDeepestPoint = true;
+    jolt_world::System()->GetNarrowPhaseQueryNoLock().CastShape(cast, settings, start, nearest, {}, {}, filter);
+    if (!(nearest.GetEarlyOutFraction() < walk.fraction)) return 0;
+    walk.fraction = nearest.result.mFraction;
+    walk.frame = g_walkProps.at(nearest.result.mBodyID2.GetIndexAndSequenceNumber());
+    walk.normal = mod::ToApi(V(nearest.outward));
+    walk.point = mod::ToApi(jolt_world::ToWorld(V(start + nearest.result.mContactPointOn2)));
+    return 1;
 }
 
 int PropRequest(const MmlPropPhysicsRequest *request, void *) {
     using mod::FromApi;
     const auto &r = *request;
+    if (r.op == MML_PROP_PHYSICS_WALK_SWEEP)
+        return r.size >= sizeof r && r.walk ? SweepWalk(*r.walk) : 0;
     auto it = g_props.find(r.frame);
+    if (r.op == MML_PROP_PHYSICS_WALK_TOUCH) {
+        if (r.size < sizeof r || !r.walk || it == g_props.end() || it->second.body.IsInvalid()) return 0;
+        const auto &hit = *r.walk;
+        ++it->second.walkContacts;
+        const auto motion = mod::HumanMotionOf(hit.player, MML_HUMAN_MOTION_TRACK | MML_HUMAN_MOTION_VELOCITY);
+        if (!motion.vehicle && motion.state != MML_HUMAN_STATE_AIR)
+            jolt_world::QueueWalkPush(it->second.body, hit.player, FromApi(hit.point), FromApi(hit.normal),
+                                      FromApi(motion.world_velocity));
+        return 1;
+    }
     if (r.op == MML_PROP_PHYSICS_CREATE) {
         const bool extended = r.size >= offsetof(MmlPropPhysicsRequest, flags);
         void *native = extended ? r.native_actor : nullptr;
         const V3 spin = extended ? FromApi(r.angular_velocity) : V3{};
-        const uint32_t flags = r.size >= sizeof(MmlPropPhysicsRequest) ? r.flags : 0u;
+        const uint32_t flags = r.size >= offsetof(MmlPropPhysicsRequest, walk) ? r.flags : 0u;
         if (native || (flags & MML_PROP_PHYSICS_DEBRIS)) {
             const auto pose = mod::WorldFrame(r.frame);
             if (!pose || !jolt_world::Running()) return 0;
@@ -899,7 +960,13 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
 }
 }
 
+void SetWalkFilter(bool (*filter)(void *)) { g_walkFilter = filter; }
+
 bool InstallProps() {
+    if (g_walkFilter && MML_HAS(mod::H, prop_physics_contact) &&
+        MML_HAS(mod::H, prop_physics_provider_ex) &&
+        mod::H->prop_physics_provider_ex(mod::M, PropRequest, nullptr,
+            MML_PROP_PHYSICS_NATIVE | MML_PROP_PHYSICS_DEBRIS | MML_PROP_PHYSICS_WALK)) return true;
     if (MML_HAS(mod::H, prop_physics_contact) &&
         MML_HAS(mod::H, prop_physics_provider_ex) &&
         mod::H->prop_physics_provider_ex(mod::M, PropRequest, nullptr,
@@ -972,8 +1039,10 @@ void PrepareProps() {
             .velocity={v[0],v[1],v[2]}, .spin=prop.spin,
             .mass=mass, .friction=cartridge ? .60f : .65f,
             .restitution=cartridge ? .10f : .08f,
-            .layer=jolt_world::kLooseItem, .response=response});
+            .layer=jolt_world::kLooseItem, .response=response, .impactFrame=frame});
         if (prop.body.IsInvalid()) continue;
+        if (!(prop.flags & MML_PROP_PHYSICS_DEBRIS))
+            g_walkProps.emplace(prop.body.GetIndexAndSequenceNumber(), frame);
         TracePropGround(frame, prop, pos, JPH::Quat(-q.x,-q.y,-q.z,q.w), true);
         if (MML_HAS(mod::H, prop_disable_shadow_receivers))
             mod::H->prop_disable_shadow_receivers(mod::M, frame);
@@ -987,11 +1056,39 @@ void PrepareProps() {
 }
 
 void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal) {
-    auto it = g_propContacts.find(body.GetIndexAndSequenceNumber());
-    if (it == g_propContacts.end() || speed < .25f || speed <= it->second.speed) return;
-    it->second.point = point;
-    it->second.normal = normal;
-    it->second.speed = speed;
+    if (speed < .25f) return;
+    const auto key = body.GetIndexAndSequenceNumber();
+    const auto it = g_bodies.find(key);
+    if (it == g_bodies.end() || !it->second.impactFrame) return;
+    auto &source = it->second;
+    const bool cartridge = source.model->casing.radius > 0.f;
+    if ((!cartridge && speed < .65f) || speed <= source.impactSpeed) return;
+    if (source.impactSpeed == 0.f) g_pendingImpacts.push_back(key);
+    source.impactPoint = point;
+    source.impactNormal = normal;
+    source.impactSpeed = speed;
+}
+
+unsigned ImpactSounds(JPH::BodyID body) {
+    const auto it = g_bodies.find(body.GetIndexAndSequenceNumber());
+    return it == g_bodies.end() ? 0u : it->second.impactSounds;
+}
+
+static void SyncImpactSounds() {
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto key : g_pendingImpacts) {
+        const auto it = g_bodies.find(key);
+        if (it == g_bodies.end() || it->second.impactSpeed == 0.f) continue;
+        auto &source = it->second;
+        source.impactSpeed = 0.f;
+        if (!MML_HAS(mod::H, prop_physics_contact)) continue;
+        const bool cartridge = source.model->casing.radius > 0.f;
+        if (!cartridge && now - source.lastImpact < std::chrono::milliseconds(150)) continue;
+        source.lastImpact = now;
+        const auto point = mod::ToApi(source.impactPoint), normal = mod::ToApi(source.impactNormal);
+        if (mod::H->prop_physics_contact(mod::M, source.impactFrame, &point, &normal)) ++source.impactSounds;
+    }
+    g_pendingImpacts.clear();
 }
 
 void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 normal) {
@@ -1097,14 +1194,7 @@ void SyncProps() {
             mod::H->prop_physics_motion(mod::M, frame, &linear, &angular);
         }
     }
-    if (MML_HAS(mod::H, prop_physics_contact)) {
-        for (auto &[_, contact] : g_propContacts) {
-            if (contact.speed <= 0.f) continue;
-            const auto point = mod::ToApi(contact.point), normal = mod::ToApi(contact.normal);
-            contact.speed = 0.f;
-            mod::H->prop_physics_contact(mod::M, contact.frame, &point, &normal);
-        }
-    }
+    SyncImpactSounds();
 }
 std::string State() {
     std::string props;
@@ -1118,6 +1208,13 @@ std::string State() {
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(prop.nativeActor)),
             prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed, Shots(prop.body), impulse,
             prop.flags & MML_PROP_PHYSICS_DEBRIS ? "true" : "false");
+        props += Fmt(",\"walk_contacts\":%u,\"impact_sounds\":%u", prop.walkContacts, ImpactSounds(prop.body));
+        if (prop.body.IsInvalid()) {
+            if (const auto matrix = mod::WorldFrame(frame)) {
+                const V3 pos{matrix[12],matrix[13],matrix[14]}, margin{2,2,2};
+                props += Fmt(",\"waiting\":\"%s\"", jolt_world::ReadyReport(pos-margin, pos+margin).c_str());
+            }
+        }
         if (const auto it = g_propContacts.find(prop.body.GetIndexAndSequenceNumber()); it != g_propContacts.end()) {
             auto &bodies = jolt_world::Bodies();
             const auto &casing = prop.model->casing;

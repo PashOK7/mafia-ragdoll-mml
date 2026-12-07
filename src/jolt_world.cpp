@@ -150,6 +150,13 @@ struct PersonPart { const void *who; float mass; };
 std::unordered_map<uint32_t, PersonPart> g_personOfBody;   // capsule -> its person and anatomical mass
 struct PersonTouch { JPH::BodyID person, body; const void *who; JPH::Vec3 n; JPH::RVec3 point; float depth; };
 std::unordered_map<uint64_t, PersonTouch> g_personTouches;   // (capsule, body) -> the latest contact of the last step
+struct WalkPush {
+    JPH::BodyID body;
+    const void *player;
+    V3 point, direction;
+    float speed = 0.f;
+};
+WalkPush g_walkPush;
 float g_personForce = 700.0f;                                 // <= 0: hard contacts (infinite strength)
 float g_personMass = 20.0f;                                   // upper bound on a segment's impact mass (kg)
 std::vector<PersonBlow> g_personBlows;                        // the last step's (PersonBlows)
@@ -218,9 +225,9 @@ public:
             headwear::FlightContact(b.GetID().GetIndexAndSequenceNumber(),a.GetID(),a.GetObjectLayer(),
                                     F(p)+OriginNow(),nv,approach);
         if (!s.mIsSensor && approach > 0) {
-            if (a.GetObjectLayer() == kLooseItem)
+            if (a.GetObjectLayer() == kLooseItem && a.IsDynamic())
                 model_physics::PropImpact(a.GetID(), approach, F(m.GetWorldSpaceContactPointOn2(0)) + OriginNow(), -nv);
-            if (b.GetObjectLayer() == kLooseItem)
+            if (b.GetObjectLayer() == kLooseItem && b.IsDynamic())
                 model_physics::PropImpact(b.GetID(), approach, F(p) + OriginNow(), nv);
         }
         if (!g_impact || approach <= 0) return;
@@ -1141,6 +1148,7 @@ void RemoveAll() {
     g_holder.clear();
     g_personOfBody.clear();
     g_personTouches.clear();
+    g_walkPush = {};
     g_pushStats = {};
     g_incoming.clear();
     g_accounts.clear();
@@ -1283,16 +1291,44 @@ void ApplyWater(float dt) {
     }
 }
 
+void QueueWalkPush(JPH::BodyID body, const void *player, V3 point, V3 outward, V3 velocity) {
+    outward.y = 0.f;
+    if (Len(outward) <= 1e-6f) return;
+    const auto direction = -Norm(outward);
+    const float speed = Dot(velocity, direction);
+    if (speed > g_walkPush.speed) g_walkPush = {body, player, point, direction, speed};
+}
+
 // Living animation is kinematic: it cannot lose momentum to a corpse. Resolve its finite segment mass locally,
 // and share ONE locomotion impulse allowance across every contact of that person, impacts included. Previously
 // each touching part supplied a fresh 20 kg impact every frame outside the force budget: an FPS-dependent motor.
 // A dynamic body's own incoming momentum is a separate, dissipative reaction, not walker-supplied energy.
 void ApplyPersonPushes(float dt) {
     g_personBlows.clear();
-    if (g_personTouches.empty()) return;
+    const auto walk = std::exchange(g_walkPush, {});
+    if (g_personTouches.empty() && walk.speed <= 0.f) return;
     JPH::BodyInterface &bi = Bodies();
     const JPH::BodyLockInterfaceNoLock &locks = g_w->system->GetBodyLockInterfaceNoLock();
     std::unordered_map<const void *, float> left;   // N s each person may still give this tick
+    if (walk.speed > 0.f && bi.IsAdded(walk.body) && g_personForce > 0.f) {
+        const JPH::BodyLockRead lock(locks, walk.body);
+        if (lock.Succeeded() && lock.GetBody().IsDynamic()) {
+            const auto &body = lock.GetBody();
+            const auto point = J(ToJolt(walk.point));
+            const auto normal = J(walk.direction);
+            const auto arm = point - body.GetCenterOfMassPosition();
+            const auto cross = arm.Cross(normal);
+            const float inverseMass = body.GetMotionProperties()->GetInverseMass()
+                + cross.Dot(body.GetInverseInertia().Multiply3x3(cross));
+            const float relative = walk.speed - body.GetPointVelocity(point).Dot(normal);
+            if (relative > 0.f && inverseMass > 0.f) {
+                const float budget = g_personForce * dt;
+                const float impulse = std::min(relative / inverseMass, budget);
+                bi.AddImpulse(walk.body, normal * impulse, point);
+                left.emplace(walk.player, budget - impulse);
+            }
+        }
+    }
     for (auto &kv : g_personTouches) {
         const PersonTouch &t = kv.second;
         if (!bi.IsAdded(t.body) || !bi.IsAdded(t.person)) continue;

@@ -59,7 +59,8 @@ JPH::BodyID CreateBody(const MmlDroppedItem &item, const LooseItem &loose) {
     return model_physics::CreateRigid(loose.model, {.position=Vec(initial.position), .rotation=Rotation(initial),
         .velocity=Vec(initial.linear), .spin=Vec(initial.angular), .mass=std::clamp(.65f + Len(half) * 4.f, .7f, 4.f),
         .friction=.72f, .angularDamping=.28f, .layer=jolt_world::kLooseItem,
-        .response={.impulsePerDamage=.065f, .maxImpulse=4.5f, .contactGraceSeconds=.15f}});
+        .response={.impulsePerDamage=.065f, .maxImpulse=4.5f, .contactGraceSeconds=.15f},
+        .impactFrame=item.frame});
 }
 
 void Release(const LooseItem &item) {
@@ -244,6 +245,7 @@ std::string State() {
                    out.size() == 1 ? "" : ",", item.handoff.id, item.held ? "true" : "false",
                    valid ? "true" : "false", sleeping ? "true" : "false", item.ragdollContacts,
                    item.model->faces, model_physics::Shots(item.body), floor.c_str());
+        out += Fmt(",\"impact_sounds\":%u", model_physics::ImpactSounds(item.body));
         if (item.firstContact.step) out += Fmt(",\"first_contact\":%s,\"deepest_contact\":%s",
             DescribeContact(item.firstContact).c_str(), DescribeContact(item.deepestContact).c_str());
         out += "}";

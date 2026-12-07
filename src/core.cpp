@@ -3517,6 +3517,9 @@ bool Start() {
     jolt_world::SetWaterQuery(WaterAt);
     jolt_ragdoll::Init(mod::Log);
     knock::Init(mod::Log);
+    model_physics::SetWalkFilter([](void *actor) {
+        return actor && actor == PlayerActor() && !IsDead(actor) && !Find(actor);
+    });
     Settings();
     if (g_cfg.enabled) model_physics::InstallProps();
     const MmlProjectileProvider projectiles{sizeof projectiles, QueryProjectile, ImpactProjectile, ProjectileExclusions};

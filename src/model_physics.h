@@ -94,6 +94,7 @@ struct RigidBody {
     float linearDamping = .05f, angularDamping = .05f;
     unsigned short layer = 0;
     Response response;
+    void *impactFrame = nullptr;
 };
 struct Hit {
     JPH::BodyID body;
@@ -109,9 +110,11 @@ bool TracePart(JPH::BodyID body, V3 start, V3 delta, float *fraction);
 bool HasSurface(JPH::BodyID body);
 bool Shot(JPH::BodyID body, V3 direction, V3 point, float damage);
 unsigned Shots(JPH::BodyID body);
+unsigned ImpactSounds(JPH::BodyID body);
 unsigned Blast(V3 centre, float reach, float speed, float lift);
 LivingContact ContactWithLiving(JPH::BodyID body);
 bool InstallProps();
+void SetWalkFilter(bool (*filter)(void *));
 void ResetProps(bool reinstall);
 void PrepareProps();
 void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal);
