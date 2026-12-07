@@ -1482,3 +1482,21 @@ Mafia10Fixes loaded provider `C434372A…` with host `CA470C20…`. The
 exact-pair receipts, timing results and rollback files are recorded in
 `../MafiaModLoader/docs/JOURNAL.md`, "Ragdoll release comparison in the
 retail labs".
+
+## 2026-12-07 — Ground penetration diagnostics
+
+The previous working-tree experiment lifted a segment after its centre crossed a one-sided floor. Its
+synthetic test placed a sphere below the surface and checked the lift. The experiment is backed up and
+removed from the build. The reported failure has yet to be captured with pre-step evidence.
+
+The opt-in recorder keeps the latest 16 ground-motion steps for each active human head, chest and pelvis.
+An automatic incident includes the step history, native and solver surfaces, contact counts, collider
+bounds, the initial joint, and the model joint at the time of the query. These are diagnostic reads
+around the existing physics update. The 1.0 and 1.2 labs both logged an intentionally low pelvis
+before its first Jolt step. Both also passed the 17 m/s Thunderbird check.
+
+Mafia10Fixes runs the accepted December 5-derived provider with this recorder enabled. The installed
+build uses the staged `MafiaModLoader/build/december5-rigid-items-20261206/ragdoll-source/` tree
+and the existing paired host.
+See the [loader journal](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--ragdoll-ground-contact-recording)
+for the exact install, receipt, and rollback paths.

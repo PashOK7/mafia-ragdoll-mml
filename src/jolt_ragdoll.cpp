@@ -1,5 +1,6 @@
 // Ragdolls on Jolt Physics (see jolt_ragdoll.h).
 #include "fmt.h"
+#include "ground_trace.h"
 #include "jolt_ragdoll.h"
 #include "pull_reach.h"
 #include "anatomy.h"
@@ -189,6 +190,7 @@ struct Entry {
     bool holding = false;
     float held = 0;
     JPH::Vec3 heldV[BODIES], heldW[BODIES];
+    ground_trace::Trace groundTrace;
 };
 std::unordered_map<const Ragdoll *, Entry> g_entries;
 std::unordered_map<std::string, SkeletalModel> g_models;
@@ -684,6 +686,8 @@ void YieldSeat(const Ragdoll *r, Entry &e) {
 
 void Init(LogFn log) {
     g_log = log;
+    ground_trace::enabled = mod::H->config_number(mod::M, "ground_contact_trace", 0) != 0;
+    if (ground_trace::enabled) RLOG("ground trace: recording head, chest and pelvis on ground ragdolls");
     g_inOrder = tunables::InOrder(g_tune);
     if (!g_inOrder) RLOG("jolt ragdoll: the tunables table is out of order: Jolt ragdolls are off");
 }
@@ -1669,6 +1673,9 @@ void Step(const std::vector<Ragdoll *> &all, float dt, const std::vector<smoke::
         }
         StepHands(e, dt);
         Muscles(r, e, dt);
+        e.groundTrace.Before(*e.ragdoll, dt, r->age,
+                             ground_trace::enabled && !e.holding && !e.car && !r->railOccupant &&
+                                 e.ragdoll->IsActive(false));
         // The static world must reach wherever the body goes.
         V3 c = JoltBridge::Origin(r) + JoltBridge::B(r, PELVIS).x;
         jolt_world::AddFocus(c - V3{12, 8, 12}, c + V3{12, 8, 12});
@@ -1685,7 +1692,10 @@ void Step(const std::vector<Ragdoll *> &all, float dt, const std::vector<smoke::
     });
     for (Ragdoll *r : all) {
         auto it = g_entries.find(r);
-        if (it != g_entries.end()) ReadBack(r, it->second, dt);
+        if (it == g_entries.end()) continue;
+        auto &entry = it->second;
+        entry.groundTrace.After(*r, *entry.ragdoll, entry.held, entry.passCar);
+        ReadBack(r, entry, dt);
     }
 }
 
@@ -1722,6 +1732,11 @@ std::string BodyReport(const std::string &args) {
     std::string s = Fmt("jolt body %p: age %.1f s, %s%s%s", rd->actor, e->age, e->ragdoll->IsActive(false) ? "moving" : "asleep",
                         e->car ? Fmt(", seated in car %p", e->car).c_str() : "",
                         e->passCar ? Fmt(", passing through car %p's hull", e->passCar).c_str() : "");
+    if (ground_trace::enabled)
+        s += Fmt("\n  ground trace: %u recent steps, %u probe intervals, incidents head=%u chest=%u pelvis=%u",
+                 static_cast<unsigned>(e->groundTrace.count), e->groundTrace.probes,
+                 static_cast<unsigned>(e->groundTrace.reported[0]), static_cast<unsigned>(e->groundTrace.reported[1]),
+                 static_cast<unsigned>(e->groundTrace.reported[2]));
     for (int b = 0; b < BODIES; b++) {
         JPH::BodyID id = e->ragdoll->GetBodyID(b);
         V3 v = F(bi.GetLinearVelocity(id)), wv = F(bi.GetAngularVelocity(id));

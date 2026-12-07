@@ -1,5 +1,6 @@
 // The mod's rigid-body world on Jolt Physics (see jolt_world.h).
 #include "fmt.h"
+#include "ground_trace.h"
 #include "jolt_world.h"
 #include "headwear.h"
 #include "dropped_items.h"
@@ -159,6 +160,7 @@ public:
         SlidingCabinContact(a, b, s);
         TraceDriver(a, b, m);
         TraceRailway(a, b, m);
+        ground_trace::RecordContact(a, b, m, s);
         if (m.mRelativeContactPointsOn1.empty()) return;
         JPH::RVec3 p = m.GetWorldSpaceContactPointOn1(0);
         JPH::Vec3 n = m.mWorldSpaceNormal;   // from a towards b
@@ -188,6 +190,7 @@ public:
         SlidingCabinContact(a, b, s);
         TraceDriver(a, b, m);
         TraceRailway(a, b, m);
+        ground_trace::RecordContact(a, b, m, s);
     }
     // A body passing through a car's hull (SetPassThrough) does not meet that car's hull bodies; it meets the car's
     // cabin, which is not one of them.
@@ -1318,7 +1321,9 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     ApplyPersonPushes(dt);
     ApplyWater(dt);
     for (auto &entry : g_holder) entry.second.touching = false;
+    if (ground_trace::enabled) ground_trace::BeginStep(collisionSteps);
     JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
+    if (ground_trace::enabled) ground_trace::updateError = static_cast<unsigned>(e);
     // Restoring collisions while the driver overlaps Tommy can prop up the
     // pelvis or push it across the street after the hands have let go.
     for (auto it = g_holder.begin(); it != g_holder.end();) {

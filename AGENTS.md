@@ -41,6 +41,9 @@ the function is in `build/x86/ragdoll.map` (the linker's map).
 
 - Everything here is English; talk to the owner in their language.
 - Both builds: what changes the mod is seen working in both labs before it is called done.
+- Diagnose the first divergence from the game pose, collision geometry or solver state before changing ragdoll
+  behavior. If the reported failure cannot be reproduced, improve the trace on the accepted physics build and
+  use the next real incident to establish the cause. Check ordinary Free Ride behavior when qualifying an optimization.
 - What the mod needs from the game and the loader does not give: a service of the loader (in MafiaModLoader, with its
   tests and docs), not a raw hook here, unless it is the mod's own logic (the dodge fix is).
 - Commit by block; never push without the owner's word.

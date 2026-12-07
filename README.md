@@ -131,6 +131,16 @@ drawn shoulder, elbow and wrist positions in world metres, left arm first, along
 Run `python tools/analyze_driver_pull.py <capture>` for the elbow path relative to each shoulder
 and the time of the fastest change in the IK correction. Older captures retain their original fields.
 
+## Diagnosing ground penetration
+
+Set `ground_contact_trace` to `true` in the ragdoll data config and reload the mod to enable recording.
+For active ground ragdolls, the recorder retains 16 recent steps for the head, chest and pelvis.
+When a sampled centre is more than 35 mm below an upward-facing native or Jolt surface, it writes a
+`ground trace incident` and the preceding steps to `mml/logs/mml.log`.
+The record includes pre-step and post-step centres, incoming velocity, solver step count and contact
+callbacks, native and Jolt surface queries, collider bounds and the current model joint.
+`ragdoll.inspect` shows how much history has accumulated and which parts have triggered.
+
 ## Building
 
 Use a MafiaModLoader SDK that declares the camera, car interaction and transport APIs. Ragdoll
