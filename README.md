@@ -30,6 +30,9 @@ into the folder containing Game.exe. [Download the latest release](https://githu
   from the pose he had a tick before the game reacted, moving as his animation moved, pushed by what killed him: a
   bullet where it struck, a car at its speed, an explosion. The game's death animation, while it plays, is the
   muscles' target for a moment; then the body goes limp.
+- **Mission-placed bodies.** A visible scene model with a complete human rig and a stable, ground-supported lying
+  pose can use ragdoll physics. The mission takes control back when it hides the model or changes its pose.
+  Hiding the model restores its authored pose if the ragdoll still owns the transforms.
 - **Dropped weapons.** A compatible MafiaModLoader lets nearby weapon drops use the same Jolt world as
   the bodies. A weapon can land on a ragdoll and remains a native pickup with its ammunition. The SDK
   lets a controller hold and release the item or collect it into the player's inventory.

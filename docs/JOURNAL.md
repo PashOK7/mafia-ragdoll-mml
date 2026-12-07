@@ -1500,3 +1500,23 @@ build uses the staged `MafiaModLoader/build/december5-rigid-items-20261206/ragdo
 and the existing paired host.
 See the [loader journal](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--ragdoll-ground-contact-recording)
 for the exact install, receipt, and rollback paths.
+
+## 2026-12-07 — Mission-placed corpses on the accepted physics build
+
+The visible body next to TruckB is Enemy13C2, a type-1 scene model with prefixed human joints. It has no
+C_human death event. The previous adopter inspected only the model's visibility flag, could retake a pose
+given back to a script, and routed generic actor hits through human-only SDK paths.
+
+The new scene binding checks ancestor visibility, a complete stable lying rig and native ground support
+under both the pelvis and upper torso. It stores the local transforms supplied by the mission and the
+last pose written by the mod. One SDK batch writes the root and skeleton. A changed local pose gives
+control to the mission until the next observed hide or replacement. Hide and unload restore the authored
+transforms when the mod still owns them. Scene bodies use the projectile provider directly. The
+December 5-derived build uses its anatomical collision shapes and the newer build retains its skinned
+projectile surface when available.
+
+Both retail labs checked the visible movement from a native projectile, authored root restoration on
+hide, scripted translation without reacquisition, a second reveal, and adoption after a visible
+hot reload. Both passed the Thunderbird road impact check. Mafia10Fixes adopted the owner's Enemy13C2
+in place after loading provider `26D60F20…`.
+[Exact installation and backup](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--mission-placed-corpses-restored).

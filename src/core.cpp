@@ -44,6 +44,7 @@
 #include "ragcam.h"
 #include "mod.h"
 #include "ragdoll.h"
+#include "scene_corpses.h"
 #include "scenery.h"
 #include "vehicles.h"
 #include "mml/path.h"
@@ -80,8 +81,6 @@ struct Config {
 } g_cfg;
 
 std::vector<std::unique_ptr<Ragdoll>> g_ragdolls;
-constexpr int kPlacedModelActor = 1;   // a scene2 C_actor with no human health or animation controller
-constexpr unsigned kModelFrame = 9;
 unsigned g_tick;
 DWORD g_playerRisingUntil;   // the player gets up (human_get_up) until then, or 0
 float g_lastDt = 1.0f / 60.0f;
@@ -550,6 +549,7 @@ void Drop(void *actor) {
     for (size_t i = 0; i < g_ragdolls.size(); i++)
         if (g_ragdolls[i]->actor == actor) {
             StopHandoverPose(actor);
+            if (g_ragdolls[i]->sceneCorpse) scene_corpses::Release(*g_ragdolls[i], true);
             g_ragdolls.erase(g_ragdolls.begin() + i);
             Unshape(actor);
             ReleaseCorpseCollision(actor);
@@ -557,8 +557,9 @@ void Drop(void *actor) {
             return;
         }
 }
-void EraseAt(size_t i) {
+void EraseAt(size_t i, bool framesValid = true) {
     StopHandoverPose(g_ragdolls[i]->actor);
+    if (g_ragdolls[i]->sceneCorpse) scene_corpses::Release(*g_ragdolls[i], framesValid);
     Unshape(g_ragdolls[i]->actor);
     ReleaseCorpseCollision(g_ragdolls[i]->actor);
     g_ragdolls.erase(g_ragdolls.begin() + i);
@@ -573,7 +574,7 @@ void Purge(std::span<Ragdoll *const> rebound = {}) {
         if (std::find(rebound.begin(), rebound.end(), rd) == rebound.end() &&
             (g_freed.count(rd->Model()) || rd->UsesAny(g_freed))) {
             LOG("ragdoll %p: the game freed its model's frames (rebuilt: a restart, a respawn): dropped", rd->actor);
-            EraseAt(i);
+            EraseAt(i, false);
             continue;
         }
         i++;
@@ -590,16 +591,7 @@ void Purge(std::span<Ragdoll *const> rebound = {}) {
 // to a new pedestrian: the game's again.
 bool AliveAgain(const Ragdoll *rd) {
     if (rd->puppet) return false;
-    if (rd->sceneCorpse) {
-        const auto actor = ActorInfo(rd->actor);
-        if (actor.kind != kPlacedModelActor || actor.frame != rd->Model() ||
-            H->frame_is_on(M, actor.frame) != 1) return true;
-        if (!rd->scenePoseWritten) return false;
-        const auto root = WorldFrame(rd->Frames()[19]);
-        const char *bone = nullptr;
-        return !root || Len(V3{root[12], root[13], root[14]} - rd->rootPos) > .02f ||
-               !rd->PosePositionCurrent() || rd->Overwritten(&bone) > .5f;
-    }
+    if (rd->sceneCorpse) return !scene_corpses::Owns(*rd);
     if (rd->pedestrian) {
         const auto ped = PedestrianInfo(rd->actor).ped;
         return !IsPed(rd->actor) || !ped.spawned || ped.alive;
@@ -894,9 +886,10 @@ void GiveShapes() {
     MmlCapsule caps[Ragdoll::BulletShapeCount()]{};
     const bool proceduralHits = MML_HAS(H, projectile_human_hit) && H->projectile_human_hit;
     for (auto &r : g_ragdolls) {
-        const bool dead = r->sceneCorpse || IsDead(r->actor);
+        if (r->sceneCorpse) continue;
+        const bool dead = IsDead(r->actor);
         const bool modelSurface = dead && jolt_ragdoll::HasModelSurface(r.get());
-        if (!r->pedestrian && !r->sceneCorpse && MML_HAS(H, human_corpse_collision)) {
+        if (!r->pedestrian && MML_HAS(H, human_corpse_collision)) {
             const bool groundBody = g_cfg.enabled && modelSurface && !r->carExtraction && !SeatCarOf(r->actor);
             H->human_corpse_collision(M, r->actor, groundBody ? 1 : 0);
         }
@@ -1385,7 +1378,7 @@ void ApplyTransportShot(const MmlTransportShot &shot) {
     ++g_corpseHits;
 }
 
-enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, PhysicalModel, CorpseBody };
+enum ProjectileTarget : uint32_t { TransportBody = 1, DogBody, PhysicalModel, CorpseBody, SceneCorpseBody };
 
 
 int ProjectileExclusions(void **objects, int capacity, void *) {
@@ -1397,10 +1390,24 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
     if (!g_cfg.enabled || !g_cfg.bullets) return 0;
     const V3 from = FromApi(segment->from), axis = FromApi(segment->direction), origin = FromApi(segment->origin);
     float limit = segment->limit;
+    for (const auto &body : g_ragdolls) {
+        if (!body->sceneCorpse) continue;
+        const V3 offset = body->Center() - from;
+        if (Len(offset - axis * std::clamp(Dot(offset, axis), 0.f, limit)) > 2.f ||
+            !scene_corpses::Owns(*body)) continue;
+        V3 point;
+        const bool modelSurface = jolt_ragdoll::HasModelSurface(body.get());
+        const int shape = modelSurface ? jolt_ragdoll::CorpseShotShape(body.get(), from, axis * limit, &point)
+                                       : jolt_ragdoll::ShotPart(body.get(), from, axis * limit, &point);
+        if (shape < 0) continue;
+        const int part = modelSurface ? Ragdoll::BulletBody(shape) : shape;
+        limit = Len(point - from);
+        *hit = {limit, SceneCorpseBody, reinterpret_cast<uintptr_t>(body->actor), part};
+    }
     const bool proceduralHits = MML_HAS(H, projectile_human_hit) && H->projectile_human_hit;
     for (const auto &body : g_ragdolls) {
-        if (!proceduralHits || !jolt_ragdoll::HasModelSurface(body.get()) ||
-            (!body->sceneCorpse && !IsDead(body->actor))) continue;
+        if (!proceduralHits || body->sceneCorpse || !jolt_ragdoll::HasModelSurface(body.get()) ||
+            !IsDead(body->actor)) continue;
         const auto offset = body->Center() - from;
         if (Len(offset - axis * std::clamp(Dot(offset, axis), 0.f, limit)) > 2.f) continue;
         V3 point;
@@ -1423,9 +1430,9 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
     const auto humanInFront = [&](V3 point) {
         if (Dot(point - from, axis) <= 0.f) return false;
         for (const auto &r : g_ragdolls) {
-            if (Len(r->Center() - point) > 2.f) continue;
+            if (r->sceneCorpse || Len(r->Center() - point) > 2.f) continue;
             V3 contact{};
-            const auto trace = r->sceneCorpse || IsDead(r->actor)
+            const auto trace = IsDead(r->actor)
                 ? jolt_ragdoll::CorpseShotShape : jolt_ragdoll::ShotPart;
             if (trace(r.get(), from, point - from, &contact) >= 0) return true;
         }
@@ -1444,6 +1451,15 @@ int QueryProjectile(const MmlProjectileSegment *segment, MmlProjectileHit *hit, 
 
 int ImpactProjectile(const MmlProjectileSegment *segment, const MmlProjectileHit *hit, void *) {
     const V3 axis = FromApi(segment->direction), point = FromApi(segment->from) + axis * hit->distance;
+    if (hit->kind == SceneCorpseBody) {
+        void *actor = reinterpret_cast<void *>(hit->object);
+        Ragdoll *body = Find(actor);
+        if (!body || !body->sceneCorpse || !scene_corpses::Owns(*body)) return 0;
+        const float dv = Kick(body, axis, point, segment->damage, hit->part, g_cfg.shot);
+        g_lastBullet = {actor, point, hit->part, hit->part, dv, g_tick};
+        ++g_corpseHits;
+        return 1;
+    }
     if (hit->kind == PhysicalModel)
         return model_physics::Shot(JPH::BodyID(static_cast<uint32_t>(hit->object)), axis, point, segment->damage);
     if (hit->kind == DogBody) {
@@ -2172,8 +2188,12 @@ bool SafeApply(Ragdoll *r, bool rendering = false) {
         auto sample = [&] { SampleHandoverPose(entry, r, rendering ? 3 : 1); };
         Guarded(sample);   // diagnostics must not prevent the ordinary pose write
     }
-    auto f = [&] { r->Apply(); };
-    const bool result = Guarded(f);
+    bool applied = true;
+    auto f = [&] {
+        if (r->sceneCorpse) applied = scene_corpses::Apply(*r);
+        else r->Apply();
+    };
+    const bool result = Guarded(f) && applied;
     if (result && entry) {
         auto sample = [&] { SampleHandoverPose(entry, r, rendering ? 4 : 2); };
         Guarded(sample);
@@ -2191,74 +2211,27 @@ float SafeOverwritten(Ragdoll *r) {
 // tick's and the frame's, so the model's update has the last of its motion), then left be until it wakes or the
 // engine writes them (0.1 degrees: a write read back differs by float rounding, an animation's frame by far more).
 bool AtRest(Ragdoll *r, float overwritten) {
-    if (!r->sleeping || overwritten > 0.1f || !r->PosePositionCurrent()) { r->restWrites = 0; return false; }
+    if (!r->sleeping || overwritten > 0.1f || (!r->sceneCorpse && !r->PosePositionCurrent())) {
+        r->restWrites = 0;
+        return false;
+    }
     if (r->restWrites >= 2) return true;
     r->restWrites++;
     return false;
 }
 
-// Scene scripts can reveal a posed copy of a corpse instead of killing a C_human. Require a
-// complete lying skeleton, ground support and a stable pose across two observations. Generic
-// actors are still owned by the scene: a hide, replacement or new scripted pose returns control.
-std::unordered_map<void *, Ragdoll::PoseSnap> g_sceneCorpsePoses;
-std::vector<void *> g_sceneModels;
-ULONGLONG g_nextSceneCorpseScan = 0;
 ULONGLONG g_nextModelPreparation = 0;
-
-void AdoptSceneCorpses(const V3 &position) {
-    const auto now = GetTickCount64();
-    if (now < g_nextSceneCorpseScan || !jolt_world::Running()) return;
-    g_nextSceneCorpseScan = now + 250;
-    g_sceneModels.resize(std::max<size_t>(64, g_sceneModels.capacity()));
-    int count = H->world_near(M, &position.x, g_cfg.trackRadius, kPlacedModelActor,
-                              g_sceneModels.data(), static_cast<int>(g_sceneModels.size()));
-    if (count > static_cast<int>(g_sceneModels.size())) {
-        g_sceneModels.resize(count);
-        count = H->world_near(M, &position.x, g_cfg.trackRadius, kPlacedModelActor,
-                              g_sceneModels.data(), count);
-    }
-    decltype(g_sceneCorpsePoses) next;
-    for (int i = 0; i < std::min(count, static_cast<int>(g_sceneModels.size())); ++i) {
-        void *actor = g_sceneModels[i];
-        if (Find(actor)) continue;
-        const auto state = ActorInfo(actor);
-        if (state.kind != kPlacedModelActor || !state.frame || FrameInfo(state.frame).type != kModelFrame ||
-            H->frame_is_on(M, state.frame) != 1) continue;
-        Ragdoll::PoseSnap pose{};
-        std::string error;
-        if (!Ragdoll::Snapshot(state.frame, nullptr, &pose, &error)) continue;
-        const V3 pelvis = pose.pts[Ragdoll::PELVIS];
-        const V3 spine = pose.pts[Ragdoll::NECK] - pelvis;
-        if (Len(spine) < .25f || std::abs(Norm(spine).y) > .60f) continue;
-        const auto from = pelvis + V3{0,.10f,0}, to = pelvis - V3{0,.48f,0};
-        MmlHit floor{};
-        if (!H->world_ray(M, &from.x, &to.x, MML_WORLD_STATIC, actor, &floor) || floor.normal[1] < .45f)
-            continue;
-
-        const auto before = g_sceneCorpsePoses.find(actor);
-        bool stable = before != g_sceneCorpsePoses.end() && before->second.SameBinding(pose);
-        if (stable) {
-            for (int joint = 0; joint < 20; ++joint) {
-                if (Len(before->second.org[joint] - pose.org[joint]) > .004f ||
-                    Dot(before->second.rot[joint].r[1], pose.rot[joint].r[1]) < .9999f ||
-                    Dot(before->second.rot[joint].r[2], pose.rot[joint].r[2]) < .9999f) {
-                    stable = false;
-                    break;
-                }
-            }
-        }
-        next.emplace(actor, pose);
-        if (!stable) continue;
-        auto body = std::make_unique<Ragdoll>();
-        body->sceneCorpse = true;
-        body->keyVtable = state.class_token;
-        if (!body->Init(actor, state.frame, pose, &error) || !jolt_ragdoll::Add(body.get(), &error)) continue;
-        WatchRagdoll(body.get());
-        LOG("scene corpse %p (%s) adopted", actor, FrameInfo(state.frame).name);
-        g_ragdolls.push_back(std::move(body));
-        next.erase(actor);
-    }
-    g_sceneCorpsePoses.swap(next);
+bool AdoptSceneCorpse(void *actor, const MmlActorState &native, const Ragdoll::PoseSnap &pose) {
+    if (Find(actor)) return false;
+    auto body = std::make_unique<Ragdoll>();
+    body->sceneCorpse = true;
+    body->keyVtable = native.class_token;
+    std::string error;
+    if (!body->Init(actor, native.frame, pose, &error) || !jolt_ragdoll::Add(body.get(), &error)) return false;
+    WatchRagdoll(body.get());
+    LOG("scene corpse %p (%s) adopted", actor, FrameInfo(native.frame).name);
+    g_ragdolls.push_back(std::move(body));
+    return true;
 }
 
 // ---- every tick: the poses of the people near the player remembered, and the deaths caught (people die through
@@ -2271,7 +2244,7 @@ void TrackPoses(float dt) {
     void *pl = PlayerActor();
     if (!pl) return;
     V3 pp = WorldPosition(pl);
-    AdoptSceneCorpses(pp);
+    if (jolt_world::Running()) scene_corpses::Scan(pp, g_cfg.trackRadius, AdoptSceneCorpse);
     const auto now = GetTickCount64();
     void *prepare = nullptr;
     float prepareDistance = 35.f * 35.f;
@@ -2504,6 +2477,15 @@ void TickBody(float dt) {
     SafeWatchTramGetUps();
     for (size_t i = 0; i < g_ragdolls.size();) {
         Ragdoll *rd = g_ragdolls[i].get();
+        if (rd->sceneCorpse) {
+            if (!scene_corpses::Owns(*rd)) {
+                LOG("scene corpse %p returned to its mission", rd->actor);
+                EraseAt(i);
+                continue;
+            }
+            ++i;
+            continue;
+        }
         // an actor freed and its memory reused by another object
         if (!rd->pedestrian && ActorInfo(rd->actor).class_token != rd->keyVtable) {
             LOG("actor %p was replaced by another object, ragdoll dropped", rd->actor);
@@ -2623,7 +2605,7 @@ void TickBody(float dt) {
     if (joltOk) KnockByBodies(dt);
     for (size_t i = 0; i < g_ragdolls.size();) {
         Ragdoll *rd = g_ragdolls[i].get();
-        const bool headwearActive = joltOk && jolt_ragdoll::Has(rd);
+        const bool headwearActive = joltOk && !rd->sceneCorpse && jolt_ragdoll::Has(rd);
         if (AtRest(rd, SafeOverwritten(rd))) {
             if (headwearActive) headwear::Advance(*rd,dt);
             i++;
@@ -2634,7 +2616,7 @@ void TickBody(float dt) {
             // the game's idea of where the body is: the actor's position or the element's, in the model's parent's space
             const auto position = ToApi(rd->rootPos);
             if (rd->pedestrian) H->pedestrian_sync_frame_position(M, rd->actor, &position);
-            else H->actor_sync_frame_position(M, rd->actor, &position);
+            else if (!rd->sceneCorpse) H->actor_sync_frame_position(M, rd->actor, &position);
             i++;
         } else {
             LOG("ragdoll %p faulted while writing, dropped", rd->actor);
@@ -3009,6 +2991,10 @@ void Render() {
     for (auto &r : g_ragdolls) {
         // the game brought him back since our tick: the game's (the tick drops the ragdoll)
         if (SafeAliveAgain(r.get())) continue;
+        if (r->sceneCorpse) {
+            if (!AtRest(r.get(), 0)) SafeApply(r.get(), true);
+            continue;
+        }
         if (r->carExtraction || g_lastAttached.serial == r->serial) {
             auto reach = [&] { PosePullArms(r.get()); };
             Guarded(reach);
@@ -3325,6 +3311,7 @@ void OnCarExploded(void *car) {
 }
 
 void OnActorDestroyed(void *actor) {
+    scene_corpses::Forget(actor);
     if (actor == g_doorPull.car || actor == g_doorPull.player || actor == g_doorPull.victim) g_doorPull = {};
     if (actor == g_carEntry.car || actor == g_carEntry.player) g_carEntry = {};
     if (actor == g_interruptedEntry.car || actor == g_interruptedEntry.player) g_interruptedEntry = {};
@@ -3345,7 +3332,6 @@ void OnActorDestroyed(void *actor) {
     g_poses.erase(actor);
     g_beforeHumanHit.erase(actor);
     g_lastDrawn.erase(actor);
-    g_sceneCorpsePoses.erase(actor);
     g_isHuman.erase(actor);
     g_failed.erase(actor);
     vehicles::Forget(actor);
@@ -3423,8 +3409,7 @@ void OnWorldReset(const char *reason) {
     g_lastDrawn.clear();
     g_isHuman.clear();
     g_failed.clear();
-    g_sceneCorpsePoses.clear();
-    g_nextSceneCorpseScan = 0;
+    scene_corpses::Reset();
     g_preparedModels.clear();
     g_nextModelPreparation = 0;
     g_carTracks.clear();
@@ -3471,8 +3456,10 @@ void Settings() {
         Purge();
         const int state = H->mission_state();
         if (state == MML_MISSION_RUNNING || state == MML_MISSION_PAUSED) {
-            for (const auto &r : g_ragdolls)
+            for (const auto &r : g_ragdolls) {
+                if (r->sceneCorpse) scene_corpses::Release(*r, true);
                 if ((r->puppet || r->knockdown) && !IsDead(r->actor)) GetUp(r->actor, r.get());
+            }
         }
         OnWorldReset("disabled");
         for (void *frame : g_watched) H->frame_watch(M, frame, nullptr, nullptr);
@@ -3553,7 +3540,12 @@ void Stop() {
     g_carriageMeshes.clear();
     EndPullTrace("unload");
     ragcam::Stop();
-    for (auto &r : g_ragdolls) Unshape(r->actor);
+    Purge();
+    for (auto &r : g_ragdolls) {
+        if (r->sceneCorpse) scene_corpses::Release(*r, true);
+        Unshape(r->actor);
+    }
+    scene_corpses::Reset();
     g_ragdolls.clear();
     jolt_ragdoll::Clear();
     jolt_world::Stop();

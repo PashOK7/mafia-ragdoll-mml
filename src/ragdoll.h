@@ -43,7 +43,6 @@ public:
     HatFit hatFit;
     bool pedestrian = false;   // `actor` is a pedestrian manager element
     bool sceneCorpse = false;  // the scene supplies a stationary pose, with no human life cycle
-    bool scenePoseWritten = false;
     bool carExtraction = false; // follow the puller's track, which outlasts the victim's track
     uint32_t keyVtable = 0;    // the actor's vtable when the ragdoll started (detects a reused address)
     bool puppet = false;       // started by command on a living human (no death)
@@ -74,7 +73,7 @@ public:
         void *parent; // the root frame's parent, which can change even when the root survives
         bool SameBinding(const PoseSnap &other) const;
     };
-    static bool Snapshot(void *model, const V3 *dir, PoseSnap *out, std::string *err);
+    static bool Snapshot(void *model, const V3 *dir, PoseSnap *out, std::string *err, bool placed = false);
     static bool ReferencePose(void *model, PoseSnap *out, std::string *err);
     // Bind to the freshly resolved frames in live. An earlier pose can supply the initial transforms.
     bool Init(void *key, void *model, const PoseSnap &live, std::string *err, const PoseSnap *start = nullptr);
@@ -92,7 +91,9 @@ public:
     void PhysicalPose(M3 *rot19, V3 *org19) const;
     // Puts a pose on a skeleton (`frames20`: the frames Capture finds): the world rotations of frames 0..18 and the
     // pelvis frame's world origin; the root (19) stays where the game has it. `model` is re-skinned (as in Apply).
-    static void WritePose(void *model, void *const *frames20, const M3 *rot19, const V3 &pelvis);
+    static bool WritePose(void *model, void *const *frames20, const M3 *rot19, const V3 &pelvis,
+                          const V3 *rootWorldPosition = nullptr);
+    bool ApplyScenePose();
     // A frame's world rotation (rows) and origin, set through its parent.
     static void PlaceFrame(void *frame, const M3 &rot, const V3 &pos);
     void *const *Frames() const { return frames; }   // the skeleton's 20 frames (PoseSnap's order)

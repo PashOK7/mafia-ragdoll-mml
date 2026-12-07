@@ -35,13 +35,25 @@ def check(game):
     def visibility(on):
         game.tool('script', code=f'findframe 0, "{MODEL}"\nfrm_seton 0, {int(on)}\nend')
 
+    def frame_position(name=MODEL):
+        return next(frame['pos'] for frame in game.call('frames.find', name=name)['found']
+                    if frame['name'] == name)
+
+    def move_script_frame(position):
+        game.tool('script', code=f'findframe 0, "{MODEL}"\nfrm_setpos 0, 0\nend',
+                  flt={str(i): n for i, n in enumerate(position)})
+
     visibility(False)
     game.sleep(650)
     assert body() is None, body()
+    authored = frame_position()
     visibility(True)
     game.sleep(2500)
     settled = body()
-    assert settled and settled['scene_corpse'] and settled['model_geometry'], settled
+    assert settled and settled['scene_corpse'], settled
+    if 'model_geometry' in settled:
+        assert settled['model_geometry'], settled
+    drawn_chest = frame_position(f'{MODEL}.back3')
     visits = game.call('ragdoll.state')['corpse_hits']
     fire_at(game, settled['chest'], [.8, -.6, 0])
     game.sleep(230)
@@ -50,15 +62,34 @@ def check(game):
     assert moved and moved['body_serial'] == settled['body_serial'], moved
     assert state['corpse_hits'] == visits + 1 and state['last_bullet']['actor'] == actor, state['last_bullet']
     assert dist(moved['chest'], settled['chest']) > .01, (settled, moved)
+    assert dist(frame_position(f'{MODEL}.back3'), drawn_chest) > .005, drawn_chest
 
     visibility(False)
     game.sleep(650)
     assert body() is None, body()
+    assert dist(frame_position(), authored) < .003, (frame_position(), authored)
     visibility(True)
     game.sleep(1250)
     visible = body()
     assert visible and visible['scene_corpse'] and visible['body_serial'] != settled['body_serial'], visible
-    print(game.build, 'scene corpse binds its model, responds to a projectile and releases on hide', flush=True)
+
+    root = frame_position()
+    scripted = [root[0] + .25, root[1], root[2]]
+    move_script_frame(scripted)
+    game.sleep(1350)
+    assert body() is None, body()
+    assert dist(frame_position(), scripted) < .003, (frame_position(), scripted)
+    visibility(False)
+    game.sleep(650)
+    move_script_frame(authored)
+    visibility(True)
+    game.sleep(1250)
+    revealed = body()
+    assert revealed and revealed['body_serial'] != visible['body_serial'], revealed
+    assert game.call('mod.reload', id='ragdoll')['loaded']
+    game.sleep(1500)
+    assert (body() or {}).get('scene_corpse'), body()
+    print(game.build, 'projectile and drawn pose, authored pose on hide, script control and visible reload passed', flush=True)
 
 
 if __name__ == '__main__':

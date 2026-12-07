@@ -207,21 +207,20 @@ bool Ragdoll::PoseSnap::SameBinding(const PoseSnap &other) const {
     return parent == other.parent && std::equal(std::begin(frames), std::end(frames), std::begin(other.frames));
 }
 
-bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string *err) {
+bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string *err, bool placed) {
     if (!model) { *err = "no model frame"; return false; }
     static const char *names[] = {"r_thigh", "r_shin", "r_foot", "l_thigh", "l_shin", "l_foot", "back1", "back2", "back3",
                                   "neck", "r_shoulder", "r_arm", "r_elbow", "r_hand", "l_shoulder", "l_arm", "l_elbow", "l_hand"};
     void **f = out->frames;
-    std::string sceneName;
+    std::string prefix;
+    bool checkedPrefix = false;
     for (int i = 0; i < 18; i++) {
         f[i] = mod::H->frame_find_child(mod::M, model, names[i]);
-        if (!f[i]) {
-            // Scene-authored overrides use the placed model's name as the joint's prefix.
-            if (sceneName.empty()) {
-                if (const char *name = mod::FrameInfo(model).name) sceneName = std::string(name) + '.';
-            }
-            if (!sceneName.empty()) f[i] = mod::H->frame_find_child(mod::M, model, (sceneName + names[i]).c_str());
+        if (!f[i] && !checkedPrefix) {
+            checkedPrefix = true;
+            if (const char *name = mod::FrameInfo(model).name; name && *name) prefix = std::string(name) + '.';
         }
+        if (!f[i] && !prefix.empty()) f[i] = mod::H->frame_find_child(mod::M, model, (prefix + names[i]).c_str());
         if (!f[i]) { *err = std::string("joint not found: ") + names[i]; return false; }
     }
     enum { RTH, RSH, RFT, LTH, LSH, LFT, B1, B2, B3, NK, RCL, RAR, REL, RHA, LCL, LAR, LEL, LHA };
@@ -229,6 +228,7 @@ bool Ragdoll::Snapshot(void *model, const V3 *dirIn, PoseSnap *out, std::string 
     if (!pelvis) { *err = "pelvis frame missing"; return false; }
     void *root = mod::H->frame_parent(mod::M, pelvis);
     if (!root) { *err = "root frame missing"; return false; }
+    if (placed && root != model) { *err = "placed skeleton belongs to another model"; return false; }
     f[18] = pelvis;
     f[19] = root;
 
@@ -578,10 +578,6 @@ void Ragdoll::Apply() {
         l.wrote = true;
         applied[appliedCount++] = {l.frame, w, origin + bodyOffset};
     }
-    if (sceneCorpse) {
-        mod::H->frame_refresh(mod::M, model, 0);
-        scenePoseWritten = true;
-    }
     // (the bones are written through the loader's bone_set: it updates the model once after RENDER_BEGIN's mods, as
     // LS3D's Update re-skins the mesh from its joints, and keeps the pose drawn for human_get_up)
 }
@@ -600,12 +596,13 @@ void Ragdoll::PhysicalPose(M3 *rot, V3 *org) const {
     }
 }
 
-void Ragdoll::WritePose(void *model, void *const *f, const M3 *rot, const V3 &pelvis) {
+bool Ragdoll::WritePose(void *model, void *const *f, const M3 *rot, const V3 &pelvis,
+                        const V3 *rootWorldPosition) {
     void *root = f[19];
     const auto rootW = mod::WorldFrame(root);
-    if (!rootW) return;
+    if (!rootW) return false;
     M3 rootRot = M3::FromWorld(rootW.data());
-    MmlFramePoseWrite writes[19];
+    MmlFramePoseWrite writes[20];
     float rotations[19][4];
     for (int i = 0; i < 19; i++) {
         void *parent = mod::H->frame_parent(mod::M, f[i]);
@@ -614,19 +611,42 @@ void Ragdoll::WritePose(void *model, void *const *f, const M3 *rot, const V3 &pe
         for (int j = 0; j < 19 && !known; j++) if (f[j] == parent) { parentW = rot[j]; known = true; }
         if (!known && parent) {
             const auto pw = mod::WorldFrame(parent);
-            if (!pw) return;
+            if (!pw) return false;
             parentW = M3::FromWorld(pw.data());
         }
         M3 local = rot[i] * parentW.T();
         float m[16] = {local.r[0].x, local.r[0].y, local.r[0].z, 0, local.r[1].x, local.r[1].y, local.r[1].z, 0,
                        local.r[2].x, local.r[2].y, local.r[2].z, 0, 0, 0, 0, 1};
-        if (!mod::H->frame_quat_from_matrix(mod::M, m, rotations[i])) return;
+        if (!mod::H->frame_quat_from_matrix(mod::M, m, rotations[i])) return false;
         writes[i] = {f[i], nullptr, rotations[i]};
     }
-    const V3 local = M3::Raw(rootW.data()).Inverse().Apply(pelvis - V3{rootW[12], rootW[13], rootW[14]});
+    const V3 rootOrigin = rootWorldPosition ? *rootWorldPosition : V3{rootW[12], rootW[13], rootW[14]};
+    const V3 local = M3::Raw(rootW.data()).Inverse().Apply(pelvis - rootOrigin);
     const MmlVec3 position{local.x, local.y, local.z};
     writes[18].position = &position;
-    mod::H->frame_pose_batch(mod::M, model, writes, static_cast<int>(std::size(writes)));
+    if (!rootWorldPosition) return mod::H->frame_pose_batch(mod::M, model, writes, 19) != 0;
+    V3 rootLocal = *rootWorldPosition;
+    if (void *parent = mod::H->frame_parent(mod::M, root)) {
+        const auto parentWorld = mod::WorldFrame(parent);
+        if (!parentWorld) return false;
+        rootLocal = M3::Raw(parentWorld.data()).Inverse().Apply(rootLocal - V3{parentWorld[12], parentWorld[13], parentWorld[14]});
+    }
+    const MmlVec3 rootPosition = mod::ToApi(rootLocal);
+    writes[19] = {root, &rootPosition, nullptr};
+    return mod::H->frame_pose_batch(mod::M, model, writes, 20) != 0;
+}
+
+bool Ragdoll::ApplyScenePose() {
+    M3 rotations[19];
+    V3 positions[19];
+    PhysicalPose(rotations, positions);
+    const V3 pelvis = body[B_PELVIS].x;
+    float low = pelvis.y;
+    for (const auto &part : body) low = std::min(low, part.x.y - part.radius);
+    const V3 wantedRoot = origin + V3{pelvis.x, low, pelvis.z};
+    if (!WritePose(model, frames, rotations, positions[18], &wantedRoot)) return false;
+    rootPos = wantedRoot;
+    return true;
 }
 
 void Ragdoll::PlaceFrame(void *frame, const M3 &rot, const V3 &pos) {
