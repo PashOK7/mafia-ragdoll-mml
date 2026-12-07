@@ -10,7 +10,7 @@
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/TempAllocator.h>
-#include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -32,6 +32,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include "scenery.h"
@@ -51,6 +52,11 @@ double Now() {
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t);
     return 1000.0 * (double)t.QuadPart / (double)f.QuadPart;
+}
+
+void SetWorkerFpu(unsigned short control, unsigned int mxcsr) {
+    __asm fldcw control
+    _mm_setcsr(mxcsr);
 }
 
 // ---- Jolt's plumbing
@@ -144,6 +150,7 @@ void NoteCarReaction(const void *car);
 class Contacts final : public JPH::ContactListener {
 public:
     void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m, JPH::ContactSettings &s) override {
+        const std::lock_guard lock(m_state);
         if (a.GetObjectLayer() == kLooseItem && b.GetUserData() &&
             jolt_ragdoll::OwnsBody(b.GetID().GetIndexAndSequenceNumber()))
             dropped_items::Contact(a.GetID().GetIndexAndSequenceNumber());
@@ -185,6 +192,7 @@ public:
         if (b.IsDynamic()) g_impact(b.GetID(), approach, wp, nv);
     }
     void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m, JPH::ContactSettings &s) override {
+        const std::lock_guard lock(m_state);
         PersonContact(a, b, m, s);
         WheelContact(a, b, m, s);
         DrivenCarContact(a, b, m, s);
@@ -206,6 +214,7 @@ public:
     // A body passing through a car's hull (SetPassThrough) does not meet that car's hull bodies; it meets the car's
     // cabin, which is not one of them.
     JPH::ValidateResult OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg, const JPH::CollideShapeResult &) override {
+        const std::lock_guard lock(m_state);
         if (a.IsDynamic() && b.IsDynamic() && bool(a.GetUserData())!=bool(b.GetUserData())) {
             const auto &loose=a.GetUserData() ? b : a;
             const auto &wearer=a.GetUserData() ? a : b;
@@ -225,6 +234,10 @@ public:
         return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
     }
 private:
+    // Jolt can report different pairs concurrently. The callbacks share contact records
+    // that the game thread consumes after Update joins all of its jobs.
+    std::mutex m_state;
+
     static void TraceRailway(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m) {
         const bool riderA = a.GetObjectLayer() == kOccupant;
         if ((!riderA && b.GetObjectLayer() != kOccupant) || m.mRelativeContactPointsOn1.empty()) return;
@@ -402,7 +415,7 @@ struct World {
     LayerVsBroadPhase vsBp;
     Contacts contacts;
     std::unique_ptr<JPH::TempAllocatorImpl> temp;
-    std::unique_ptr<JPH::JobSystemSingleThreaded> jobs;
+    std::unique_ptr<JPH::JobSystemThreadPool> jobs;
     std::unique_ptr<JPH::PhysicsSystem> system;
     V3 origin{};
 };
@@ -1110,7 +1123,14 @@ bool Start(LogFn log, const V3 &around, std::string *err) {
     }
     auto w = std::make_unique<World>();
     w->temp = std::make_unique<JPH::TempAllocatorImpl>(16 * 1024 * 1024);
-    w->jobs = std::make_unique<JPH::JobSystemSingleThreaded>(JPH::cMaxPhysicsJobs);
+    w->jobs = std::make_unique<JPH::JobSystemThreadPool>();
+    unsigned short x87;
+    __asm fnstcw x87
+    const unsigned int mxcsr = _mm_getcsr() & ~0x3fu;
+    w->jobs->SetThreadInitFunction([x87, mxcsr](int) {
+        SetWorkerFpu(x87, mxcsr);
+    });
+    w->jobs->Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, 3);
     w->system = std::make_unique<JPH::PhysicsSystem>();
     w->system->Init(16384, 0, 16384, 8192, w->bp, w->vsBp, w->pairs);
     JPH::PhysicsSettings ps = w->system->GetPhysicsSettings();

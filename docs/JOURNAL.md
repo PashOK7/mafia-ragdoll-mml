@@ -1552,3 +1552,11 @@ labs verified the distance while looking level and upward and retained all
 150 cylindrical bodies after three presses. The verified pair is installed
 in Mafia10Fixes.
 [Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--three-metre-casing-cube-and-accumulation).
+
+## 2026-12-07 — Parallel Jolt for dense debris
+
+Use three Jolt worker threads with the game thread's floating-point controls.
+The listener synchronizes the shared records updated by contact callbacks.
+Both retail labs measured the 650-casing workload and checked live ejection,
+projectile and collision behavior, including the hidden truck impact.
+[Measurements and deployment receipt](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--parallel-jolt-and-the-thompson-contact).
