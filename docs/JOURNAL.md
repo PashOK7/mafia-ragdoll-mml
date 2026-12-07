@@ -1520,3 +1520,17 @@ hide, scripted translation without reacquisition, a second reveal, and adoption 
 hot reload. Both passed the Thunderbird road impact check. Mafia10Fixes adopted the owner's Enemy13C2
 in place after loading provider `26D60F20…`.
 [Exact installation and backup](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--mission-placed-corpses-restored).
+
+## 2026-12-07 — Cylindrical casing contacts
+
+The brass and shotgun casing prisms now supply the dimensions of Jolt
+cylinders with matching axes and centres. The cylinder is shared by the
+solver and projectile rays. A supporting side contact supplies a torque
+opposing axial spin, bounded by the estimated normal load and by the
+angular impulse needed to stop. Airborne cases retain their ordinary
+angular damping.
+
+Both retail labs passed the real ejection, native pellet and ten-pellet
+spread, casing-to-casing collision, rolling and rest checks. The exact
+December 5-derived build was verified in Mafia10Fixes as generation 2 of
+PID 13704. [Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--cylinder-contacts-and-projectiles-for-casings).

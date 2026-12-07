@@ -13,9 +13,11 @@
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <algorithm>
@@ -57,7 +59,12 @@ struct Prop {
 };
 std::unordered_map<void *, Prop> g_props;
 std::unordered_set<void *> g_propVisuals;
-struct PropContact { void *frame; V3 point{}, normal{}; float speed = 0.f; };
+struct PropContact {
+    void *frame;
+    V3 point{}, normal{}, support{};
+    float speed = 0.f;
+    unsigned casingContacts = 0, rollingSteps = 0;
+};
 std::unordered_map<uint32_t, PropContact> g_propContacts;
 struct RaySample { unsigned count; V3 start, direction; float limit; bool found; };
 RaySample g_lastRay{};
@@ -253,6 +260,14 @@ void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact c
 
 bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fraction) {
     auto &bodies = jolt_world::Bodies();
+    if (model.casing.radius > 0.f) {
+        JPH::RayCastResult hit;
+        hit.mFraction = *fraction;
+        const JPH::RRayCast ray{J(jolt_world::ToJolt(from)), J(delta)};
+        if (!bodies.GetTransformedShape(id).CastRay(ray, hit)) return false;
+        *fraction = hit.mFraction;
+        return true;
+    }
     JPH::RVec3 pos;
     JPH::Quat rotation;
     bodies.GetPositionAndRotation(id, pos, rotation);
@@ -415,7 +430,65 @@ float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, fl
     return lift;
 }
 
-ModelPtr RigidFrame(void *frame) {
+namespace {
+ModelPtr CookCasing(const Surface &surface) {
+    if (surface.vertices.size() < 3 || surface.indices.empty()) return {};
+    JPH::Vec3 lo = J(surface.vertices.front()), hi = lo;
+    for (V3 vertex : surface.vertices) {
+        if (!Finite(vertex)) return {};
+        lo = JPH::Vec3::sMin(lo, J(vertex));
+        hi = JPH::Vec3::sMax(hi, J(vertex));
+    }
+    const JPH::Vec3 size = hi - lo;
+    JPH::Vec3 axis = JPH::Vec3::sZero();
+    axis.SetComponent(size.GetHighestComponentIndex(), 1.f);
+    const float halfLength = .5f * size.Dot(axis);
+    if (halfLength <= 0.f) return {};
+
+    // Both stock cases have a triangular cross section. Fit its circumcircle
+    // in the plane normal to the model's long axis.
+    const auto radial = [&](V3 vertex) {
+        const auto v = J(vertex);
+        return v - axis * v.Dot(axis);
+    };
+    const auto a = radial(surface.vertices.front());
+    JPH::Vec3 ab = JPH::Vec3::sZero();
+    for (V3 vertex : surface.vertices) {
+        const auto offset = radial(vertex) - a;
+        if (offset.LengthSq() > ab.LengthSq()) ab = offset;
+    }
+    JPH::Vec3 ac = JPH::Vec3::sZero();
+    float area = 0.f;
+    for (V3 vertex : surface.vertices) {
+        const auto offset = radial(vertex) - a;
+        const float candidate = axis.Dot(ab.Cross(offset));
+        if (std::abs(candidate) > std::abs(area)) {
+            area = candidate;
+            ac = offset;
+        }
+    }
+    if (std::abs(area) < 1e-10f) return {};
+    const auto radialCentre = a + (ac * ab.LengthSq() - ab * ac.LengthSq()).Cross(axis) / (2.f * area);
+    float radiusSq = 0.f;
+    for (V3 vertex : surface.vertices)
+        radiusSq = std::max(radiusSq, (radial(vertex) - radialCentre).LengthSq());
+    const float radius = std::sqrt(radiusSq);
+    const auto centre = radialCentre + axis * (.5f * (lo + hi).Dot(axis));
+    const auto cylinder = JPH::CylinderShapeSettings(halfLength, radius, .08f * std::min(radius, halfLength)).Create();
+    if (!cylinder.IsValid()) return {};
+    const auto shape = JPH::RotatedTranslatedShapeSettings(
+        centre, JPH::Quat::sFromTo(JPH::Vec3::sAxisY(), axis), cylinder.Get()).Create();
+    if (!shape.IsValid()) return {};
+    auto model = std::make_shared<Model>();
+    model->collider = shape.Get();
+    model->triangles = shape.Get();
+    model->faces = static_cast<unsigned>(surface.indices.size() / 3);
+    model->casing = {V(centre), V(axis), radius, halfLength};
+    return model;
+}
+}
+
+ModelPtr RigidFrame(void *frame, bool casing) {
     const auto *h = mod::H;
     if (!MML_HAS(h, frame_meshes)) return {};
     const auto root = mod::WorldFrame(frame);
@@ -441,7 +514,7 @@ ModelPtr RigidFrame(void *frame) {
             surface.indices.push_back(base + piece.index[i]);
         }
     }
-    return Cook(surface, Kind::Rigid);
+    return casing ? CookCasing(surface) : Cook(surface, Kind::Rigid);
 }
 
 std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> binding,
@@ -784,7 +857,9 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
             const V3 position{pose[12],pose[13],pose[14]};
             if (!jolt_world::StaticReady(position-V3{2,2,2},position+V3{2,2,2})) return 0;
         }
-        auto model = RigidFrame(r.frame);
+        const bool casing = (flags & (MML_PROP_PHYSICS_DEBRIS | MML_PROP_PHYSICS_CONTACTS)) ==
+            (MML_PROP_PHYSICS_DEBRIS | MML_PROP_PHYSICS_CONTACTS);
+        auto model = RigidFrame(r.frame, casing);
         if (!model || !std::isfinite(r.initial.mass) || !Finite(spin) ||
             !Finite({r.initial.velocity[0],r.initial.velocity[1],r.initial.velocity[2]})) return 0;
         auto visual = mod::FrameChildren(r.frame, true);
@@ -841,11 +916,19 @@ void PrepareProps() {
         const Q q = QuatOf(M3::FromWorld(matrix.data()));
         const auto *v = prop.initial.velocity;
         const float mass = std::max(prop.initial.mass, (prop.flags & MML_PROP_PHYSICS_DEBRIS) ? .001f : 1.f);
+        const bool cartridge = prop.model->casing.radius > 0.f;
+        Response response;
+        if (cartridge) {
+            response.impulsePerDamage = mass * .11f;
+            response.maxImpulse = mass * 8.f;
+        }
         prop.body = CreateRigid(prop.model, {.position=pos, .rotation=JPH::Quat(-q.x,-q.y,-q.z,q.w),
             .velocity={v[0],v[1],v[2]}, .spin=prop.spin,
-            .mass=mass, .layer=jolt_world::kLooseItem});
+            .mass=mass, .friction=cartridge ? .60f : .65f,
+            .restitution=cartridge ? .10f : .08f,
+            .layer=jolt_world::kLooseItem, .response=response});
         if (prop.body.IsInvalid()) continue;
-        if (prop.flags & MML_PROP_PHYSICS_CONTACTS)
+        if (cartridge)
             g_propContacts.emplace(prop.body.GetIndexAndSequenceNumber(), PropContact{frame});
         auto &b = jolt_world::Bodies();
         for (const Push &push : prop.pushes)
@@ -860,6 +943,43 @@ void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal) {
     it->second.point = point;
     it->second.normal = normal;
     it->second.speed = speed;
+}
+
+void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 normal) {
+    auto it = g_propContacts.find(body.GetIndexAndSequenceNumber());
+    if (it == g_propContacts.end()) return;
+    auto &contact = it->second;
+    if (g_propContacts.contains(other.GetIndexAndSequenceNumber())) ++contact.casingContacts;
+    if (staticSupport && normal.y > contact.support.y) contact.support = normal;
+}
+
+void ResistCasingRoll(float dt) {
+    if (g_propContacts.empty()) return;
+    auto &bodies = jolt_world::Bodies();
+    const auto gravity = jolt_world::System()->GetGravity();
+    constexpr float rollingResistance = .075f;
+    for (auto &[key, contact] : g_propContacts) {
+        const auto support = J(contact.support);
+        contact.support = {};
+        const JPH::BodyID id(key);
+        if (support.GetY() <= .5f || !bodies.IsActive(id)) continue;
+        const auto &prop = g_props.at(contact.frame);
+        const auto &casing = prop.model->casing;
+        const auto axis = bodies.GetRotation(id) * J(casing.axis);
+        // The circular wall rolls. A case resting on an end is not rolling around its axle.
+        if (std::abs(axis.Dot(support)) > .5f) continue;
+        const float spin = bodies.GetAngularVelocity(id).Dot(axis);
+        if (spin == 0.f) continue;
+        const float inverseInertia = axis.Dot(bodies.GetInverseInertia(id).Multiply3x3(axis));
+        if (!(inverseInertia > 0.f)) continue;
+        // Estimate the weight normal to the supporting surface. Limit the
+        // opposing angular impulse to stopping the current axial rotation.
+        const float normalLoad = prop.initial.mass * std::max(0.f, -gravity.Dot(support));
+        const float limit = rollingResistance * normalLoad * casing.radius * dt;
+        const float impulse = std::clamp(spin / inverseInertia, -limit, limit);
+        bodies.AddAngularImpulse(id, axis * -impulse);
+        ++contact.rollingSteps;
+    }
 }
 
 void SyncProps() {
@@ -894,11 +1014,25 @@ std::string State() {
     std::string props;
     for (const auto &[frame, prop] : g_props) {
         const auto speed = prop.body.IsInvalid() ? 0.f : jolt_world::Bodies().GetLinearVelocity(prop.body).Length();
-        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f,\"debris\":%s}",
+        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f,\"debris\":%s",
             props.empty() ? "" : ",", static_cast<unsigned>(reinterpret_cast<uintptr_t>(frame)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(prop.nativeActor)),
             prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed,
             prop.flags & MML_PROP_PHYSICS_DEBRIS ? "true" : "false");
+        if (const auto it = g_propContacts.find(prop.body.GetIndexAndSequenceNumber()); it != g_propContacts.end()) {
+            auto &bodies = jolt_world::Bodies();
+            const auto &casing = prop.model->casing;
+            const V3 centre = jolt_world::ToWorld(V(bodies.GetCenterOfMassPosition(prop.body)));
+            const auto axis = bodies.GetRotation(prop.body) * J(casing.axis);
+            props += Fmt(",\"casing\":{\"centre\":[%.6f,%.6f,%.6f],\"axis\":[%.6f,%.6f,%.6f],"
+                         "\"radius\":%.6f,\"length\":%.6f,\"axial_spin\":%.5f,\"asleep\":%s,\"shots\":%u,"
+                         "\"case_contacts\":%u,\"rolling_steps\":%u}",
+                         centre.x, centre.y, centre.z, axis.GetX(), axis.GetY(), axis.GetZ(),
+                         casing.radius, 2.f*casing.halfLength, bodies.GetAngularVelocity(prop.body).Dot(axis),
+                         bodies.IsActive(prop.body) ? "false" : "true", Shots(prop.body),
+                         it->second.casingContacts, it->second.rollingSteps);
+        }
+        props += '}';
     }
     const auto &ray = g_lastRay;
     return Fmt("{\"props\":[%s],\"rays\":%u,\"found\":%s,\"from\":[%.4f,%.4f,%.4f],"

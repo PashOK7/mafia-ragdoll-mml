@@ -18,11 +18,16 @@ struct Surface {
     std::vector<V3> vertices;
     std::vector<uint32_t> indices;
 };
+struct CasingCylinder {
+    V3 centre{}, axis{};
+    float radius = 0.f, halfLength = 0.f;
+};
 struct Model {
     JPH::RefConst<JPH::Shape> collider;
     JPH::RefConst<JPH::Shape> triangles;
     std::vector<V3> vertices;
     unsigned faces = 0;
+    CasingCylinder casing;
     Kind kind = Kind::Rigid;
 };
 using ModelPtr = std::shared_ptr<const Model>;
@@ -35,7 +40,7 @@ JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float ra
 JPH::RefConst<JPH::Shape> AnatomicalContact(const JPH::Shape &surface, const JPH::Shape &anatomy);
 ModelPtr Scale(ModelPtr model, float scale);
 float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth);
-ModelPtr RigidFrame(void *frame);
+ModelPtr RigidFrame(void *frame, bool casing = false);
 // The attachment has its own collider. An optional hit label allows the
 // projectile to reach it through the articulation while it is visibly mounted.
 constexpr int SeparateSurface = -2;
@@ -110,6 +115,8 @@ bool InstallProps();
 void ResetProps(bool reinstall);
 void PrepareProps();
 void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal);
+void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 normal);
+void ResistCasingRoll(float dt);
 void SyncProps();
 bool OwnsPropVisual(void *visual);
 std::string State();
