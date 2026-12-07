@@ -1620,3 +1620,18 @@ is shared by dropped inventory, props, fragments and weapon debris. The host
 selects the native sound and tracks the voices. Both builds passed the walking
 and fall-audio fixtures and the world-step regression suite passed offline.
 [Runtime evidence](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--native-walking-and-impact-audio-for-rigid-props).
+
+## 2026-12-07 — Swept rigid contacts and non-finite state
+
+The shared vehicle sweep now calls Jolt's contact-point reducer only for
+manifolds larger than four points, matching Jolt's ordinary collision path.
+With a single point the reducer could previously access a nonexistent second
+point. Both retail builds accepted the original contacts through road-vehicle
+passes over the mission 11 fragments without reporting a non-finite state.
+
+`rigid_nonfinite_trace` checks loose bodies and vehicle proxies before and
+after force application, before Jolt, between substeps, after Jolt and after
+rolling resistance. The bounded incident record contains numeric state and
+contact IDs. `debug_rigid_draw` displays the nearby Jolt colliders from the
+actual shape triangles and solver pose. Both settings default to off.
+[Reproduction and validation](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--non-finite-rigid-bodies-during-vehicle-contact).

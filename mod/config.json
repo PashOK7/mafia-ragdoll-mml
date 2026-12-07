@@ -4,6 +4,8 @@
   "car_feel": true,
   "bullets": true,
   "debug_draw": false,
+  "debug_rigid_draw": false,
+  "rigid_nonfinite_trace": false,
   "player_ragdoll_f8": false,
   "pedestrian_trace_to_disk": false,
   "bullet_kick": 1.0,

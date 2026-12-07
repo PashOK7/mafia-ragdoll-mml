@@ -1,7 +1,7 @@
 {
   "id": "ragdoll",
   "name": "Ragdolls: physical bodies for the dead and the knocked down (Jolt Physics)",
-  "version": "0.1.71",
+  "version": "0.1.72",
   "type": "native",
   "entry": "ragdoll.dll",
   "enabled": true,
@@ -21,7 +21,9 @@
           {"key": "bullets", "label": "Bullets push bodies"},
           {"key": "blast_knockdown", "label": "Blasts knock Tommy down"},
           {"key": "track_radius", "label": "Watched within", "min": 20, "max": 150, "step": 10, "unit": "m"},
-          {"key": "debug_draw", "label": "Bodies drawn"}
+          {"key": "debug_draw", "label": "Bodies drawn"},
+          {"key": "debug_rigid_draw", "label": "Rigid Jolt colliders"},
+          {"key": "rigid_nonfinite_trace", "label": "Trace invalid rigid bodies"}
         ]
       },
       {

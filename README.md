@@ -106,6 +106,7 @@ returns him to world coordinates. A fall over open air keeps its downward speed.
 | | Blasts knock Tommy down | a native heavy blast fall uses ragdoll physics for the player |
 | | Watched within | how far from the player people's poses are kept (a death starts from them) |
 | | Bodies drawn | the bodies' capsules drawn over the world (to see what the physics sees) |
+| | Rigid Jolt colliders | wireframes of nearby solver shapes: active loose bodies in green, sleeping ones in blue, and vehicle proxies in amber |
 | Forces | Bullet's push, Whole body share, Spread of a blow, Fastest part | how hard a bullet pushes, how much of it moves the whole body, how far around the hit it spreads, the fastest it makes one part |
 | | Strongest shot | the most momentum one hit gives a body (a script's huge damage stays a shot) |
 | | Last shots kept | a living man's last bullets given to his body when he dies within this time |
@@ -115,6 +116,11 @@ returns him to world coordinates. A fall over open air keeps its downward speed.
 
 The same keys are in `mod/config.json` (the defaults); what is changed in the game is kept in
 `mml\data\ragdoll\config.json`.
+
+For a non-finite rigid-body incident, enable `rigid_nonfinite_trace` with `config.set`.
+`ragdoll.rigid_diagnostics` reports the number of incidents and the first failing stage's
+substep and fields. The incident log records the last finite pose, the first invalid pose,
+and recent contact data identified by numeric body and subshape IDs.
 
 ## To do
 

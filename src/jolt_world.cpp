@@ -5,6 +5,7 @@
 #include "headwear.h"
 #include "dropped_items.h"
 #include "model_physics.h"
+#include "rigid_diagnostics.h"
 #include "jolt_ragdoll.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
@@ -45,6 +46,7 @@ namespace jolt_world {
 namespace {
 
 LogFn g_log;
+bool g_traceRigid;
 struct OccupantCabin { const void *car; bool railway; };
 std::unordered_map<uint64_t, OccupantCabin> g_occupantCabins; // refreshed by the solver before each step
 std::unordered_map<uint64_t, RailwayStep> g_railwayContacts;
@@ -192,8 +194,11 @@ void NoteCarReaction(const void *car);
 
 class Contacts final : public JPH::ContactListener {
 public:
+    rigid_diagnostics::Trace *rigidTrace = nullptr;
+
     void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m, JPH::ContactSettings &s) override {
         const std::lock_guard lock(m_state);
+        if (rigidTrace && !s.mIsSensor) rigidTrace->Contact(a, b, m);
         if (a.GetObjectLayer() == kLooseItem && b.GetUserData() &&
             jolt_ragdoll::OwnsBody(b.GetID().GetIndexAndSequenceNumber()))
             dropped_items::Contact(a.GetID().GetIndexAndSequenceNumber());
@@ -237,6 +242,7 @@ public:
     }
     void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m, JPH::ContactSettings &s) override {
         const std::lock_guard lock(m_state);
+        if (rigidTrace && !s.mIsSensor) rigidTrace->Contact(a, b, m);
         PersonContact(a, b, m, s);
         WheelContact(a, b, m, s);
         DrivenCarContact(a, b, m, s);
@@ -482,6 +488,7 @@ struct World {
     LayerPairs pairs;
     LayerVsBroadPhase vsBp;
     Contacts contacts;
+    std::unique_ptr<rigid_diagnostics::Trace> rigidTrace;
     std::unique_ptr<JPH::TempAllocatorImpl> temp;
     std::unique_ptr<JPH::JobSystemThreadPool> jobs;
     std::unique_ptr<JPH::PhysicsSystem> system;
@@ -1217,6 +1224,7 @@ bool Start(LogFn log, const V3 &around, std::string *err) {
     // A round origin near the player: coordinates inside Jolt stay within a few hundred metres.
     w->origin = RoundOrigin(around);
     g_w = w.release();
+    SetRigidTrace(g_traceRigid);
     g_freshWorld = true;
     g_sceneryScans = g_sceneryEpoch = ~0u;
     g_appliedScan = ~0u;
@@ -1229,6 +1237,7 @@ void Stop() {
     g_floats.clear();
     g_inWater = 0;
     if (g_w) {
+        if (g_w->rigidTrace) g_w->system->RemoveStepListener(g_w->rigidTrace.get());
         RemoveAll();
         delete g_w;
         g_w = nullptr;
@@ -1240,6 +1249,29 @@ void Stop() {
         JPH::Factory::sInstance = nullptr;
         g_typesRegistered = false;
     }
+}
+
+void SetRigidTrace(bool enabled) {
+    g_traceRigid = enabled;
+    if (!g_w || bool(g_w->rigidTrace) == enabled) return;
+    if (enabled) {
+        g_w->rigidTrace = std::make_unique<rigid_diagnostics::Trace>();
+        g_w->contacts.rigidTrace = g_w->rigidTrace.get();
+        g_w->system->AddStepListener(g_w->rigidTrace.get());
+    } else {
+        g_w->system->RemoveStepListener(g_w->rigidTrace.get());
+        g_w->contacts.rigidTrace = nullptr;
+        g_w->rigidTrace.reset();
+    }
+}
+
+void DrawRigidColliders() {
+    if (g_w) rigid_diagnostics::DrawColliders(*g_w->system, g_w->origin);
+}
+
+std::string RigidTraceState() {
+    if (g_w && g_w->rigidTrace) return g_w->rigidTrace->Status();
+    return "{\"enabled\":false}";
 }
 
 bool Running() { return g_w != nullptr; }
@@ -1540,7 +1572,11 @@ void CollectVehicleSweep(JPH::Body &vehicle, JPH::Body &item, float dt, float co
                 JPH::ContactPoints onItem, onVehicle;
                 JPH::ManifoldBetweenTwoFaces(r.mContactPointOn1, r.mContactPointOn2, -normal, contactRange,
                     r.mShape1Face, r.mShape2Face, onItem, onVehicle JPH_IF_DEBUG_RENDERER(, carCentre));
-                JPH::PruneContactPoints(-normal, onItem, onVehicle JPH_IF_DEBUG_RENDERER(, carCentre));
+                if (g_w->rigidTrace) g_w->rigidTrace->SweptManifold(static_cast<unsigned>(onItem.size()));
+                // Jolt's reducer requires more than four points. In a one-point
+                // manifold it would try to select a second point out of bounds.
+                if (onItem.size() > 4)
+                    JPH::PruneContactPoints(-normal, onItem, onVehicle JPH_IF_DEBUG_RENDERER(, carCentre));
                 for (JPH::uint p = 0; p < onItem.size(); ++p) add(onItem[p], onVehicle[p]);
                 if (onItem.empty()) add(r.mContactPointOn1, r.mContactPointOn2);
                 if (contacts.size() != firstContact)
@@ -1621,9 +1657,12 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     if (dt <= 0) { g_occupantCabins.clear(); return; }
     const int ordinarySteps = std::clamp((int)std::ceil(dt * substepsPerSecond - 1e-3f), 1, maxCollisionSteps);
     double t0 = Now();
+    auto *rigidTrace = g_w->rigidTrace.get();
+    if (rigidTrace) rigidTrace->Begin(*g_w->system, dt);
     RememberVelocities();
     ApplyPersonPushes(dt);
     ApplyWater(dt);
+    if (rigidTrace) rigidTrace->Scan(*g_w->system, "after external forces");
     for (auto &entry : g_holder) entry.second.touching = false;
     const int collisionSteps = ordinarySteps;
     auto sweptContacts = VehicleSweptContacts(dt, collisionSteps);
@@ -1632,13 +1671,24 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
         g_w->system->AddConstraints(sweptContacts.data(), (int)sweptContacts.size());
     }
     if (ground_trace::enabled) ground_trace::BeginStep(collisionSteps);
+    if (rigidTrace) rigidTrace->BeforeUpdate(*g_w->system, collisionSteps);
     JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
+    if (rigidTrace) rigidTrace->Scan(*g_w->system, "after Jolt update");
     if (!sweptContacts.empty()) {
         g_w->system->RemoveConstraints(sweptContacts.data(), (int)sweptContacts.size());
         g_sweptVehicleNormals.clear();
     }
     if (ground_trace::enabled) ground_trace::updateError = static_cast<unsigned>(e);
     model_physics::ResistCasingRoll(dt);
+    if (rigidTrace) {
+        rigidTrace->Scan(*g_w->system, "after casing rolling resistance");
+        rigidTrace->Report(g_w->origin, static_cast<unsigned>(e), [](JPH::BodyID id) {
+            if (const auto it = g_carOfBody.find(id.GetIndexAndSequenceNumber()); it != g_carOfBody.end())
+                return Fmt("vehicle=%p", it->second);
+            if (auto rigid = model_physics::DescribeRigid(id); !rigid.empty()) return rigid;
+            return std::string{};
+        });
+    }
     // Restoring collisions while the driver overlaps Tommy can prop up the
     // pelvis or push it across the street after the hands have let go.
     for (auto it = g_holder.begin(); it != g_holder.end();) {

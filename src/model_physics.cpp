@@ -1196,6 +1196,17 @@ void SyncProps() {
     }
     SyncImpactSounds();
 }
+std::string DescribeRigid(JPH::BodyID id) {
+    const auto body = g_bodies.find(id.GetIndexAndSequenceNumber());
+    if (body == g_bodies.end() || body->second.model->kind != Kind::Rigid) return {};
+    for (const auto &[frame, prop] : g_props) {
+        if (prop.body != id) continue;
+        return Fmt("frame=%p actor=%p faces=%u", frame, prop.nativeActor, prop.model->faces);
+    }
+    const auto frame = body->second.impactFrame;
+    return Fmt("frame=%p faces=%u", frame, body->second.model->faces);
+}
+
 std::string State() {
     std::string props;
     for (const auto &[frame, prop] : g_props) {

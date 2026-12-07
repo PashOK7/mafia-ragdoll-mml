@@ -50,6 +50,9 @@ inline V3 ToWorld(const V3 &local) { return local + Origin(); }
 //   him when nothing dynamic exists.
 // Dynamic bodies are the callers'; they read their bodies after this.
 void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, void (*attachSeats)() = nullptr);
+void SetRigidTrace(bool enabled);
+void DrawRigidColliders();
+std::string RigidTraceState();
 
 // A body that started inside a car's hull (a convex hull fills the cabin and the open door's gap: a person killed in
 // the doorway is born inside it). `SetPassThrough(body, car)`: its contacts with that car's hull bodies are rejected,

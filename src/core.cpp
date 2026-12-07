@@ -74,6 +74,7 @@ struct Config {
     float radius = 0.3f;          // m: the parts this close to a blow share the rest
     float remember = 0.3f;        // s: bullets in someone alive given to his body if he dies within this
     bool draw = false;            // the bodies drawn (debug)
+    bool drawRigid = false;
     bool playerRagdollF8 = false;
     bool traceToDisk = false;     // optional export of the pedestrian contact diagnostics
     bool blastKnockdown = true;   // use physics for Tommy's native heavy blast fall
@@ -2979,6 +2980,7 @@ void PosePullArms(const Ragdoll *driver) {
 
 void Render() {
     if (!g_cfg.enabled) return;
+    if (g_cfg.drawRigid) jolt_world::DrawRigidColliders();
     Purge();
     PruneOccupants();
     auto arms = [] { RestorePullArms(); };
@@ -3481,6 +3483,8 @@ void Settings() {
     g_cfg.shot.maxImpulse = num("bullet_most", d.shot.maxImpulse);
     g_cfg.remember = num("bullet_remember", d.remember);
     g_cfg.draw = flag("debug_draw", d.draw);
+    g_cfg.drawRigid = flag("debug_rigid_draw", d.drawRigid);
+    jolt_world::SetRigidTrace(flag("rigid_nonfinite_trace", false));
     g_cfg.traceToDisk = flag("pedestrian_trace_to_disk", d.traceToDisk);
     g_cfg.blastKnockdown = flag("blast_knockdown", d.blastKnockdown);
     g_cfg.blast = num("blast_push", d.blast);

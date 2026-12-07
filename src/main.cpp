@@ -135,6 +135,7 @@ int Command(const char *args, MmlReply *r, void *user) {
     if (!strcmp(name, "dogs")) { Reply(r, dogs::State()); return 0; }
     if (!strcmp(name, "dropped_items")) { Reply(r, dropped_items::State()); return 0; }
     if (!strcmp(name, "model_physics")) { Reply(r, model_physics::State()); return 0; }
+    if (!strcmp(name, "rigid_diagnostics")) { Reply(r, jolt_world::RigidTraceState()); return 0; }
     if (!strcmp(name, "static_floor")) {
         V3 at{};
         const char *point = args ? strchr(args, '[') : nullptr;
@@ -236,6 +237,7 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         {"start", "a ragdoll on someone alive (a puppet), by his address: {\"actor\": \"0x...\"} or {\"pedestrian\": \"0x...\"}"},
         {"drop", "the ragdoll taken off someone (a living one gets up): {\"actor\": \"0x...\"}"},
         {"jolt", "the rigid-body world and the ragdolls' bodies, described"},
+        {"rigid_diagnostics", "bounded numerical diagnostics for loose Jolt bodies"},
         {"inspect", "read-only physics joints, initial pose and render errors: {actor | pedestrian: 0x...}"},
         {"handover", "retained car-contact poses for 3.5 s; stages 1/2 tick apply, 3/4 render apply, 5 world drawn: {actor | pedestrian}"},
         {"trajectory", "last car contact or {pedestrian: 0x...}; native, physics and drawn pose samples including failed ragdolls"},

@@ -124,4 +124,5 @@ void ResistCasingRoll(float dt);
 void SyncProps();
 bool OwnsPropVisual(const void *visual);
 std::string State();
+std::string DescribeRigid(JPH::BodyID id);
 } // namespace model_physics
