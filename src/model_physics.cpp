@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,7 @@ struct Body {
     Response response;
     std::chrono::steady_clock::time_point created;
     unsigned shots = 0;
+    float lastShotImpulse = 0.f;
 };
 std::unordered_map<uint32_t, Body> g_bodies;
 struct Push { V3 impulse, point; };
@@ -57,9 +59,11 @@ struct Prop {
     void *nativeActor = nullptr;
     V3 spin{};
     uint32_t flags = 0;
+    V3 previousLow{};
+    bool groundCrossingReported = false;
 };
 std::unordered_map<void *, Prop> g_props;
-std::unordered_set<void *> g_propVisuals;
+std::unordered_set<const void *> g_propVisuals;
 struct PropContact {
     void *frame;
     V3 point{}, normal{}, support{};
@@ -86,8 +90,6 @@ JPH::RefConst<JPH::Shape> Hull(std::span<const V3> points, float radius) {
 }
 
 using Face = std::array<V3, 3>;
-
-V3 Centroid(const Face &face) { return (face[0] + face[1] + face[2]) * (1.f / 3.f); }
 
 void AddShellPoints(std::vector<V3> &points, const Face &face, float thickness) {
     const auto offset = Norm(Cross(face[1] - face[0], face[2] - face[0])) * (.5f * thickness);
@@ -194,47 +196,40 @@ void CookShellParts(std::span<const Face> faces, float thickness, JPH::StaticCom
     }
 }
 
-void FitSolidParts(std::span<const Face> faces, std::span<size_t> indices, float thickness,
-                   JPH::StaticCompoundShapeSettings &parts) {
+JPH::RefConst<JPH::Shape> ClosedConvexPart(std::span<const Face> faces) {
+    if (faces.size() < 4) return {};
+    using VertexKey = std::array<float, 3>;
+    using Edge = std::array<VertexKey, 2>;
+    std::map<Edge, std::array<unsigned, 2>> edges;
     std::vector<V3> points;
-    points.reserve(indices.size() * 6);
-    for (const size_t index : indices)
-        points.insert(points.end(), faces[index].begin(), faces[index].end());
-    auto shape = Hull(points, .001f);
-    if (!shape || shape->GetVolume() < 1e-10f) {
-        points.clear();
-        for (const size_t index : indices) AddShellPoints(points, faces[index], thickness);
-        shape = Hull(points, 0.f);
-    }
-    if (shape) {
-        const auto *hull = static_cast<const JPH::ConvexHullShape *>(shape.GetPtr());
-        // A face well inside the hull marks a recess or passage. Subdivide
-        // there before using the enclosure as solid collision.
-        const float maxFill = .006f;
-        const bool concave = indices.size() > 2 && std::ranges::any_of(indices, [&](size_t index) {
-            const auto center = J(Centroid(faces[index])) - hull->GetCenterOfMass();
-            return std::ranges::all_of(hull->GetPlanes(), [&](const JPH::Plane &plane) {
-                return plane.SignedDistance(center) < -maxFill;
-            });
-        });
-        if (!concave) {
-            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
-            return;
+    points.reserve(faces.size() * 3);
+    for (const auto &face : faces) {
+        points.insert(points.end(), face.begin(), face.end());
+        for (size_t i = 0; i < face.size(); ++i) {
+            const auto a = face[i], b = face[(i + 1) % face.size()];
+            Edge edge{{{a.x, a.y, a.z}, {b.x, b.y, b.z}}};
+            const bool reversed = edge[1] < edge[0];
+            if (reversed) std::swap(edge[0], edge[1]);
+            if (++edges[edge][reversed] > 1) return {};
         }
     }
-    if (indices.size() < 2) return;
-    const auto extent = [&] {
-        JPH::AABox bounds;
-        for (const size_t index : indices) bounds.Encapsulate(J(Centroid(faces[index])));
-        return bounds.GetSize();
-    }();
-    const int axis = extent.GetHighestComponentIndex();
-    const size_t middle = indices.size() / 2;
-    std::nth_element(indices.begin(), indices.begin() + middle, indices.end(), [&](size_t a, size_t b) {
-        return J(Centroid(faces[a]))[axis] < J(Centroid(faces[b]))[axis];
-    });
-    FitSolidParts(faces, indices.first(middle), thickness, parts);
-    FitSolidParts(faces, indices.subspan(middle), thickness, parts);
+    // A convex envelope is the authored volume only if the triangles close
+    // it and every face lies on its boundary. An open box passes the plane
+    // test, but enclosing it would put collision across its missing side.
+    for (const auto &[_, directions] : edges)
+        if (directions[0] != 1 || directions[1] != 1) return {};
+    auto shape = Hull(points, 0.f);
+    if (!shape || shape->GetVolume() < 1e-10f) return {};
+    const auto *hull = static_cast<const JPH::ConvexHullShape *>(shape.GetPtr());
+    constexpr float planeTolerance = .00025f;
+    for (const auto &face : faces) {
+        if (!std::ranges::any_of(hull->GetPlanes(), [&](const JPH::Plane &plane) {
+            return std::ranges::all_of(face, [&](V3 vertex) {
+                return std::abs(plane.SignedDistance(J(vertex) - hull->GetCenterOfMass())) <= planeTolerance;
+            });
+        })) return {};
+    }
+    return shape;
 }
 
 void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
@@ -261,9 +256,14 @@ void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact c
             if (!fresh) parent[root(i)] = root(it->second);
         }
     }
-    std::map<size_t, std::vector<size_t>> components;
-    for (size_t i = 0; i < faces.size(); ++i) components[root(i)].push_back(i);
-    for (auto &[_, indices] : components) FitSolidParts(faces, indices, thickness, parts);
+    std::map<size_t, std::vector<Face>> components;
+    for (size_t i = 0; i < faces.size(); ++i) components[root(i)].push_back(faces[i]);
+    for (const auto &[_, component] : components) {
+        if (const auto shape = ClosedConvexPart(component))
+            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
+        else
+            CookShellParts(component, thickness, parts);
+    }
 }
 
 bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fraction) {
@@ -805,8 +805,9 @@ bool Shot(JPH::BodyID id, V3 direction, V3 point, float damage) {
     } else {
         bodies.AddImpulse(id, J(impulse), J(jolt_world::ToJolt(point)));
     }
+    body.lastShotImpulse = Len(impulse);
     if (r.diagnostic) mod::Log("%s bullet impulse %.3f Ns at %.3f %.3f %.3f support %d rebound %.3f m/s",
-                                r.diagnostic, Len(impulse), point.x, point.y, point.z, supported, rebound);
+                                r.diagnostic, body.lastShotImpulse, point.x, point.y, point.z, supported, rebound);
     return true;
 }
 
@@ -874,6 +875,9 @@ int PropRequest(const MmlPropPhysicsRequest *request, void *) {
         visual.push_back(r.frame);
         if (it != g_props.end()) RemoveProp(it->second);
         g_propVisuals.insert(visual.begin(), visual.end());
+        // The current scenery scan may still include the pre-fracture visual
+        // at its old pose. Retire that solver body before enabling the moving one.
+        jolt_world::RemoveStaticVisuals(visual);
         g_props.insert_or_assign(r.frame, Prop{std::move(model),r.initial,{}, {},std::move(visual),false,native,spin,flags});
         return 1;
     }
@@ -913,7 +917,36 @@ void ResetProps(bool reinstall) {
     g_casingCrossingsLogged = 0;
     if (reinstall) InstallProps();
 }
-bool OwnsPropVisual(void *visual) { return g_propVisuals.contains(visual); }
+bool OwnsPropVisual(const void *visual) { return g_propVisuals.contains(visual); }
+
+static void TracePropGround(void *frame, Prop &prop, V3 pos, JPH::QuatArg rotation, bool handoff) {
+    if (!ground_trace::enabled || !prop.nativeActor || (prop.flags & MML_PROP_PHYSICS_DEBRIS) ||
+        prop.groundCrossingReported || prop.model->vertices.empty()) return;
+    V3 low = pos + V(rotation * J(prop.model->vertices.front()));
+    for (V3 vertex : prop.model->vertices) {
+        const auto world = pos + V(rotation * J(vertex));
+        if (world.y < low.y) low = world;
+    }
+    const V3 from = low + V3{0,.55f,0}, to = low - V3{0,.04f,0};
+    const auto native = ground_trace::NativeFloor(from, to);
+    const bool crossing = native.found && native.point.y - low.y > .025f;
+    if (handoff || crossing) {
+        const auto solver = ground_trace::SolverFloor(from, to);
+        const auto &bodies = jolt_world::Bodies();
+        const auto show = ground_trace::Show;
+        mod::Log("rigid prop %s: actor=%p frame=%p body=%08X step=%llu low=%s previous=%s position=%s "
+                 "velocity=%s spin=%s native=%s solver=%s source=%s",
+                 handoff ? "handoff" : "ground crossing", prop.nativeActor, frame,
+                 prop.body.GetIndexAndSequenceNumber(), static_cast<unsigned long long>(ground_trace::step),
+                 show(low).c_str(), show(handoff ? low : prop.previousLow).c_str(), show(pos).c_str(),
+                 show(V(bodies.GetLinearVelocity(prop.body))).c_str(),
+                 show(V(bodies.GetAngularVelocity(prop.body))).c_str(),
+                 native.Describe().c_str(), solver.Describe().c_str(),
+                 jolt_world::DescribeStaticBody(JPH::BodyID(solver.bodyOrFlags)).c_str());
+    }
+    prop.previousLow = low;
+    prop.groundCrossingReported = crossing && !handoff;
+}
 
 void PrepareProps() {
     for (auto &[frame, prop] : g_props) {
@@ -930,6 +963,10 @@ void PrepareProps() {
         if (cartridge) {
             response.impulsePerDamage = mass * .11f;
             response.maxImpulse = mass * 8.f;
+        } else if (!(prop.flags & MML_PROP_PHYSICS_DEBRIS)) {
+            // C_PhThing::Hit applies half the bullet damage as impulse on both builds.
+            response.impulsePerDamage = .5f;
+            response.maxImpulse = std::numeric_limits<float>::max();
         }
         prop.body = CreateRigid(prop.model, {.position=pos, .rotation=JPH::Quat(-q.x,-q.y,-q.z,q.w),
             .velocity={v[0],v[1],v[2]}, .spin=prop.spin,
@@ -937,6 +974,9 @@ void PrepareProps() {
             .restitution=cartridge ? .10f : .08f,
             .layer=jolt_world::kLooseItem, .response=response});
         if (prop.body.IsInvalid()) continue;
+        TracePropGround(frame, prop, pos, JPH::Quat(-q.x,-q.y,-q.z,q.w), true);
+        if (MML_HAS(mod::H, prop_disable_shadow_receivers))
+            mod::H->prop_disable_shadow_receivers(mod::M, frame);
         if (cartridge)
             g_propContacts.emplace(prop.body.GetIndexAndSequenceNumber(), PropContact{frame});
         auto &b = jolt_world::Bodies();
@@ -1047,6 +1087,7 @@ void SyncProps() {
         JPH::RVec3 origin;
         JPH::Quat rotation;
         b.GetPositionAndRotation(prop.body, origin, rotation);
+        TracePropGround(frame, prop, jolt_world::ToWorld(V(origin)), rotation, false);
         const auto position = mod::ToApi(jolt_world::ToWorld(V(origin)));
         const float q[] = {rotation.GetW(),-rotation.GetX(),-rotation.GetY(),-rotation.GetZ()};
         mod::H->prop_physics_pose(mod::M, frame, &position, q);
@@ -1069,10 +1110,13 @@ std::string State() {
     std::string props;
     for (const auto &[frame, prop] : g_props) {
         const auto speed = prop.body.IsInvalid() ? 0.f : jolt_world::Bodies().GetLinearVelocity(prop.body).Length();
-        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f,\"debris\":%s",
+        const auto body = g_bodies.find(prop.body.GetIndexAndSequenceNumber());
+        const float impulse = body == g_bodies.end() ? 0.f : body->second.lastShotImpulse;
+        props += Fmt("%s{\"prop\":\"0x%08X\",\"native_actor\":\"0x%08X\",\"ready\":%s,\"faces\":%u,\"speed\":%.4f,"
+                     "\"shots\":%u,\"shot_impulse\":%.4f,\"debris\":%s",
             props.empty() ? "" : ",", static_cast<unsigned>(reinterpret_cast<uintptr_t>(frame)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(prop.nativeActor)),
-            prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed,
+            prop.body.IsInvalid() ? "false" : "true", prop.model->faces, speed, Shots(prop.body), impulse,
             prop.flags & MML_PROP_PHYSICS_DEBRIS ? "true" : "false");
         if (const auto it = g_propContacts.find(prop.body.GetIndexAndSequenceNumber()); it != g_propContacts.end()) {
             auto &bodies = jolt_world::Bodies();

@@ -8,6 +8,8 @@
 #include "joint_resistance.h"
 #include "model_physics.h"
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -76,6 +78,28 @@ static bool ModelSurfaceTest(model_physics::RigidContact contactType) {
     }
     DestroyRigid(body);
     return clear && strike && reacted && contact;
+}
+
+static bool OpenRoofContactTest() {
+    using namespace JPH;
+    using namespace model_physics;
+    Surface roof{{{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},
+                  {-1,.4f,-1},{1,.4f,-1},{1,.4f,1},{-1,.4f,1}},
+                 {0,4,5,0,5,1,1,5,6,1,6,2,2,6,7,2,7,3,3,7,4,3,4,0,4,7,6,4,6,5}};
+    const auto open = Cook(roof, Kind::Rigid);
+    roof.indices.insert(roof.indices.end(), {0,1,2,0,2,3});
+    const auto closed = Cook(roof, Kind::Rigid);
+    if (!open || !closed) return false;
+    auto distanceFromBelow = [](const Shape &shape) {
+        RayCastResult hit;
+        const RayCast ray{Vec3(0,-.25f,0) - shape.GetCenterOfMass(), Vec3::sAxisY()};
+        if (!shape.CastRay(ray, SubShapeIDCreator{}, hit)) return -1.f;
+        return hit.mFraction;
+    };
+    const auto intoOpening = distanceFromBelow(*open->collider);
+    const auto intoClosedFace = distanceFromBelow(*closed->collider);
+    std::printf("Roof contact from below: open %.4f m, closed %.4f m\n", intoOpening, intoClosedFace);
+    return std::abs(intoOpening - .65f) < .003f && std::abs(intoClosedFace - .25f) < .001f;
 }
 
 // A supported torso with a freely hanging 6 kg head. Give the head one
@@ -324,6 +348,7 @@ int main(int, char **) {
     }
     std::string error;
     if (!jolt_world::Start(nullptr, {}, &error)) { std::puts(error.c_str()); return 1; }
+    if (!OpenRoofContactTest()) return 1;
     if (!ModelSurfaceTest(model_physics::RigidContact::Solid) || !ModelSurfaceTest(model_physics::RigidContact::Shell)) {
         std::puts("FAIL: both contact policies must merge coplanar faces, preserve openings and receive off-centre shots");
         return 1;

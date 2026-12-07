@@ -119,6 +119,6 @@ void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 n
 void TraceCasingVehicle(JPH::BodyID body, const void *vehicle, unsigned wheel, float depth, V3 normal);
 void ResistCasingRoll(float dt);
 void SyncProps();
-bool OwnsPropVisual(void *visual);
+bool OwnsPropVisual(const void *visual);
 std::string State();
 } // namespace model_physics

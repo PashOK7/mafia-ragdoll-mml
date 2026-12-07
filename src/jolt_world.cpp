@@ -546,6 +546,7 @@ void ApplyScenery() {
     unsigned round = ++g_applyRound, made = 0;
     g_staticsPending = 0;
     for (const smoke::SceneryPiece &p : scenery::Pieces()) {
+        if (model_physics::OwnsPropVisual(p.key)) continue;
         if (!InKeep(p)) continue;   // another consumer's: left out (removed below if it was a body)
         auto it = g_statics.find(p.key);
         if (it != g_statics.end() && it->second.version == p.version) { it->second.used = round; continue; }
@@ -1407,6 +1408,28 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
 bool StaticReady(const V3 &lo, const V3 &hi) {
     return Running() && g_sceneryEpoch == scenery::Epoch() && g_appliedScan != ~0u && g_appliedScan >= scenery::FullScan() &&
            scenery::Covers(lo, hi);
+}
+
+void RemoveStaticVisuals(const std::vector<void *> &visuals) {
+    if (!Running()) return;
+    auto &bodies = Bodies();
+    for (const void *visual : visuals) {
+        const auto old = g_statics.extract(visual);
+        if (old.empty()) continue;
+        const auto &entry = old.mapped();
+        if (ground_trace::enabled)
+            JLOG("rigid prop retired static: visual=%p name=%s body=%08X",
+                 visual, entry.name.c_str(), entry.body.GetIndexAndSequenceNumber());
+        bodies.RemoveBody(entry.body);
+        bodies.DestroyBody(entry.body);
+    }
+}
+
+std::string DescribeStaticBody(JPH::BodyID id) {
+    for (const auto &[source, entry] : g_statics) {
+        if (entry.body == id) return Fmt("%s (%p)", entry.name.c_str(), source);
+    }
+    return "none";
 }
 
 std::string ReadyReport(const V3 &lo, const V3 &hi) {

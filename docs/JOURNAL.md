@@ -1572,3 +1572,17 @@ The existing ground trace now captures a vehicle-assisted casing
 floor crossing. The dropped-item query carries the first and deepest
 ragdoll contact when tracing is enabled. Both additions are observational.
 [Benchmarks and incident evidence](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--weapon-contacts-wheel-crossings-and-5000-casings).
+
+## 2026-12-07 — Contact surfaces for loose rigid models
+
+Require a closed convex boundary before replacing visual triangles with a
+solid hull. Cook open and concave components as thin contact surfaces.
+The roof regression casts through an open underside and compares the
+closed control. Ordinary props use the native physical actor's bullet
+impulse per damage unit. The active provider applies the native
+dropped-object shadow receiver mode through the loader.
+The provider removes cached stationary copies of visuals at handoff.
+Optional ground-contact tracing records the original pose, the first
+crossing and the source of the solver support. It identified a separate
+stale scenery model for the intact booth in both retail builds.
+[Booth measurements and installation](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--loose-rigid-model-surfaces-shots-and-shadows).

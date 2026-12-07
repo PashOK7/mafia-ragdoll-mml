@@ -67,6 +67,9 @@ const void *HullAround(const JPH::BodyID &body, float depth, const void *onlyCar
 // is a body (none waiting for the next tick's budget). A body dropped where it is not yet would fall through the
 // street (it did after a core reload: the scene walk, the scan and the pieces take a few seconds to come).
 bool StaticReady(const V3 &lo, const V3 &hi);
+// Remove the stationary copies of visuals that now belong to a movable model.
+void RemoveStaticVisuals(const std::vector<void *> &visuals);
+std::string DescribeStaticBody(JPH::BodyID id);
 std::string ReadyReport(const V3 &lo, const V3 &hi);   // why StaticReady says what it says (for the log)
 
 // How a living person (his body-part capsules) meets dynamic bodies: not with hard contacts (a kinematic body has
