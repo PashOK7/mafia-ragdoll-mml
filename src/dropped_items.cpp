@@ -29,6 +29,7 @@ struct LooseItem {
     bool held = false;
     uint32_t releaseSequence = 0;
     unsigned ragdollContacts = 0;
+    ContactSample firstContact, deepestContact;
 };
 std::vector<LooseItem> g_bodies;
 std::vector<MmlDroppedItem> g_drops;
@@ -185,6 +186,28 @@ void Contact(uint32_t body) {
     if (it != g_bodies.end()) ++it->ragdollContacts;
 }
 
+void TraceContact(uint32_t body, const ContactSample &sample) {
+    const auto it = std::ranges::find_if(g_bodies, [body](const LooseItem &item) {
+        return item.body.GetIndexAndSequenceNumber() == body;
+    });
+    if (it == g_bodies.end()) return;
+    if (!it->firstContact.step) it->firstContact = sample;
+    if (!it->deepestContact.step || sample.depth > it->deepestContact.depth)
+        it->deepestContact = sample;
+}
+
+static std::string DescribeContact(const ContactSample &sample) {
+    if (!sample.step) return "null";
+    return Fmt("{\"step\":%llu,\"actor\":\"0x%08X\",\"limb\":%u,\"limb_shape\":%u,\"weapon_shape\":%u,"
+               "\"depth\":%.6f,\"closing_speed\":%.6f,\"weapon\":[%.6f,%.6f,%.6f],"
+               "\"limb_centre\":[%.6f,%.6f,%.6f],\"point\":[%.6f,%.6f,%.6f],\"normal\":[%.6f,%.6f,%.6f]}",
+               static_cast<unsigned long long>(sample.step), static_cast<unsigned>(sample.actor),
+               sample.limb, sample.limbShape, sample.weaponShape, sample.depth, sample.closingSpeed,
+               sample.weapon.x, sample.weapon.y, sample.weapon.z, sample.limbCentre.x, sample.limbCentre.y,
+               sample.limbCentre.z, sample.point.x, sample.point.y, sample.point.z,
+               sample.normal.x, sample.normal.y, sample.normal.z);
+}
+
 std::string State() {
     std::string out = "[";
     for (const LooseItem &item : g_bodies) {
@@ -217,10 +240,13 @@ std::string State() {
                 point.x, point.y, point.z, hitNative ? Fmt("%.6f", point.y-native.pos[1]).c_str() : "null",
                 hitJolt ? Fmt("%.6f", -.4f+.8f*hit.mFraction).c_str() : "null", up, item.handoff.phase);
         }
-        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"sleeping\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u%s}",
+        out += Fmt("%s{\"id\":%u,\"held\":%s,\"body\":%s,\"sleeping\":%s,\"ragdoll_contacts\":%u,\"faces\":%u,\"shots\":%u%s",
                    out.size() == 1 ? "" : ",", item.handoff.id, item.held ? "true" : "false",
                    valid ? "true" : "false", sleeping ? "true" : "false", item.ragdollContacts,
                    item.model->faces, model_physics::Shots(item.body), floor.c_str());
+        if (item.firstContact.step) out += Fmt(",\"first_contact\":%s,\"deepest_contact\":%s",
+            DescribeContact(item.firstContact).c_str(), DescribeContact(item.deepestContact).c_str());
+        out += "}";
     }
     return out + "]";
 }

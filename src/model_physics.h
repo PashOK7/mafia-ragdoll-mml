@@ -116,6 +116,7 @@ void ResetProps(bool reinstall);
 void PrepareProps();
 void PropImpact(JPH::BodyID body, float speed, V3 point, V3 normal);
 void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 normal);
+void TraceCasingVehicle(JPH::BodyID body, const void *vehicle, unsigned wheel, float depth, V3 normal);
 void ResistCasingRoll(float dt);
 void SyncProps();
 bool OwnsPropVisual(void *visual);

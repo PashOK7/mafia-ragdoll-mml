@@ -13,6 +13,7 @@
 #include <string_view>
 #include "core.h"
 #include "dropped_items.h"
+#include "ground_trace.h"
 #include "model_physics.h"
 #include "headwear.h"
 #include "dogs.h"
@@ -134,6 +135,21 @@ int Command(const char *args, MmlReply *r, void *user) {
     if (!strcmp(name, "dogs")) { Reply(r, dogs::State()); return 0; }
     if (!strcmp(name, "dropped_items")) { Reply(r, dropped_items::State()); return 0; }
     if (!strcmp(name, "model_physics")) { Reply(r, model_physics::State()); return 0; }
+    if (!strcmp(name, "static_floor")) {
+        V3 at{};
+        const char *point = args ? strchr(args, '[') : nullptr;
+        if (!point || sscanf(point, "[ %f , %f , %f ]", &at.x, &at.y, &at.z) != 3 ||
+            !std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z) || !jolt_world::Running()) {
+            H->reply_error(r, "expected a world point in a running solver");
+            return 1;
+        }
+        const auto native = ground_trace::NativeFloor(at, at - V3{0, 20, 0});
+        const auto solver = ground_trace::SolverFloor(at, at - V3{0, 20, 0});
+        const auto height = [](const auto &hit) { return hit.found ? Fmt("%.6f", hit.point.y) : std::string("null"); };
+        Reply(r, Fmt("{\"native\":%s,\"solver\":%s,\"solver_body\":%u,\"solver_normal_y\":%.6f}",
+                     height(native).c_str(), height(solver).c_str(), solver.bodyOrFlags, solver.normal.y));
+        return 0;
+    }
     if (!strcmp(name, "camera")) { Reply(r, ragcam::State()); return 0; }
     bool ok = false;
     const bool address = !strcmp(name, "start") || !strcmp(name, "drop") || !strcmp(name, "inspect") ||
@@ -216,6 +232,7 @@ MML_EXPORT int mml_mod_load(const MmlHost *host, MmlMod *m) {
         {"dogs", "tracked dogs and the current centre and age of each simulated quadruped"},
         {"dropped_items", "native dropped items simulated by Jolt and their ragdoll contacts"},
         {"model_physics", "model prop readiness and the latest projectile trace"},
+        {"static_floor", "read-only native and solver floor below {at: [x,y,z]}"},
         {"start", "a ragdoll on someone alive (a puppet), by his address: {\"actor\": \"0x...\"} or {\"pedestrian\": \"0x...\"}"},
         {"drop", "the ragdoll taken off someone (a living one gets up): {\"actor\": \"0x...\"}"},
         {"jolt", "the rigid-body world and the ragdolls' bodies, described"},

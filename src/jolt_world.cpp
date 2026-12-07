@@ -169,6 +169,7 @@ public:
         TraceRailway(a, b, m);
         ground_trace::RecordContact(a, b, m, s);
         TrackCasings(a, b, m, s);
+        TraceWeaponContact(a, b, m, s);
         if (m.mRelativeContactPointsOn1.empty()) return;
         JPH::RVec3 p = m.GetWorldSpaceContactPointOn1(0);
         JPH::Vec3 n = m.mWorldSpaceNormal;   // from a towards b
@@ -201,6 +202,27 @@ public:
         TraceRailway(a, b, m);
         ground_trace::RecordContact(a, b, m, s);
         TrackCasings(a, b, m, s);
+        TraceWeaponContact(a, b, m, s);
+    }
+    static void TraceWeaponContact(const JPH::Body &a, const JPH::Body &b,
+                                   const JPH::ContactManifold &m, const JPH::ContactSettings &s) {
+        if (!ground_trace::enabled || s.mIsSensor || m.mRelativeContactPointsOn1.empty()) return;
+        const bool weaponFirst = a.GetObjectLayer() == kLooseItem;
+        const auto &weapon = weaponFirst ? a : b;
+        const auto &limb = weaponFirst ? b : a;
+        if (weapon.GetObjectLayer() != kLooseItem || limb.GetObjectLayer() != kDynamic || !limb.GetUserData()) return;
+        const auto limbId = limb.GetID().GetIndexAndSequenceNumber();
+        if (!jolt_ragdoll::OwnsBody(limbId)) return;
+        const auto *ragdoll = reinterpret_cast<const Ragdoll *>(static_cast<uintptr_t>(limb.GetUserData()));
+        const auto point = weaponFirst ? m.GetWorldSpaceContactPointOn1(0) : m.GetWorldSpaceContactPointOn2(0);
+        const auto normal = weaponFirst ? m.mWorldSpaceNormal : -m.mWorldSpaceNormal;
+        dropped_items::TraceContact(weapon.GetID().GetIndexAndSequenceNumber(),
+            {ground_trace::step, reinterpret_cast<uintptr_t>(ragdoll->actor), limbId,
+             (weaponFirst ? m.mSubShapeID2 : m.mSubShapeID1).GetValue(),
+             (weaponFirst ? m.mSubShapeID1 : m.mSubShapeID2).GetValue(), m.mPenetrationDepth,
+             (weapon.GetPointVelocity(point) - limb.GetPointVelocity(point)).Dot(normal),
+             F(weapon.GetCenterOfMassPosition()) + OriginNow(), F(limb.GetCenterOfMassPosition()) + OriginNow(),
+             F(point) + OriginNow(), F(normal)});
     }
     static void TrackCasings(const JPH::Body &a, const JPH::Body &b,
                              const JPH::ContactManifold &m, const JPH::ContactSettings &s) {
@@ -310,6 +332,9 @@ private:
         JPH::Vec3 n = carA ? m.mWorldSpaceNormal : -m.mWorldSpaceNormal;   // from the car to the body
         const auto sub=carA ? m.mSubShapeID1 : m.mSubShapeID2;
         const uint64_t wheel=car.GetShape()->GetSubShapeUserData(sub);
+        if (solidBody && other.GetObjectLayer() == kLooseItem)
+            model_physics::TraceCasingVehicle(other.GetID(), owner->second, static_cast<unsigned>(wheel),
+                                              m.mPenetrationDepth, F(n));
         // Support is independent of diagnostic contact limits and compound part ordering.
         if (solidBody && n.GetY() < -0.5f) {
             if (wheel > 0 && wheel <= 32) g_wheelSupport[owner->second] |= 1u << (wheel - 1);
@@ -1122,7 +1147,7 @@ bool Start(LogFn log, const V3 &around, std::string *err) {
         g_typesRegistered = true;
     }
     auto w = std::make_unique<World>();
-    w->temp = std::make_unique<JPH::TempAllocatorImpl>(16 * 1024 * 1024);
+    w->temp = std::make_unique<JPH::TempAllocatorImpl>(32 * 1024 * 1024);
     w->jobs = std::make_unique<JPH::JobSystemThreadPool>();
     unsigned short x87;
     __asm fnstcw x87
@@ -1132,7 +1157,9 @@ bool Start(LogFn log, const V3 &around, std::string *err) {
     });
     w->jobs->Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, 3);
     w->system = std::make_unique<JPH::PhysicsSystem>();
-    w->system->Init(16384, 0, 16384, 8192, w->bp, w->vsBp, w->pairs);
+    // A dense 5,000-case pile exhausted both contact caches and constraints.
+    // Keep room for the contact graph without changing body or solver settings.
+    w->system->Init(16384, 0, 65536, 32768, w->bp, w->vsBp, w->pairs);
     JPH::PhysicsSettings ps = w->system->GetPhysicsSettings();
     // The shared world resolves millimetre-scale rigid model contacts as well
     // as human segments. Jolt's 2 cm default can swallow a thin weapon surface.
@@ -1354,8 +1381,8 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     for (auto &entry : g_holder) entry.second.touching = false;
     if (ground_trace::enabled) ground_trace::BeginStep(collisionSteps);
     JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
-    model_physics::ResistCasingRoll(dt);
     if (ground_trace::enabled) ground_trace::updateError = static_cast<unsigned>(e);
+    model_physics::ResistCasingRoll(dt);
     // Restoring collisions while the driver overlaps Tommy can prop up the
     // pelvis or push it across the street after the hands have let go.
     for (auto it = g_holder.begin(); it != g_holder.end();) {

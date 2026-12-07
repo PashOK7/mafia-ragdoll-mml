@@ -1560,3 +1560,15 @@ The listener synchronizes the shared records updated by contact callbacks.
 Both retail labs measured the 650-casing workload and checked live ejection,
 projectile and collision behavior, including the hidden truck impact.
 [Measurements and deployment receipt](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--parallel-jolt-and-the-thompson-contact).
+
+## 2026-12-07 — Contact capacity and debris diagnostics
+
+The fixed 5,000-cylinder fixture overflowed the Jolt contact caches and
+constraint storage. Use 65,536 body pairs, 32,768 contact constraints
+and 32 MiB of temporary storage. The replay completed all 96 steps
+without a dropped-contact error with those budgets.
+
+The existing ground trace now captures a vehicle-assisted casing
+floor crossing. The dropped-item query carries the first and deepest
+ragdoll contact when tracing is enabled. Both additions are observational.
+[Benchmarks and incident evidence](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--weapon-contacts-wheel-crossings-and-5000-casings).

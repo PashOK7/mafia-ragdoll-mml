@@ -35,6 +35,7 @@ void FlightContact(uint32_t,const JPH::BodyID &,unsigned,V3,V3,float) {}
 namespace dropped_items {
 bool OwnsVisual(void *) { return false; }
 void Contact(uint32_t) {}
+void TraceContact(uint32_t, const ContactSample &) {}
 }
 namespace jolt_ragdoll {
 bool OwnsBody(uint32_t) { return false; }

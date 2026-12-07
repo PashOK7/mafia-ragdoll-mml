@@ -1,5 +1,6 @@
 #include "model_physics.h"
 #include "fmt.h"
+#include "ground_trace.h"
 #include "jolt_world.h"
 #include "mod.h"
 #include "model_skeleton.h"
@@ -64,8 +65,15 @@ struct PropContact {
     V3 point{}, normal{}, support{};
     float speed = 0.f;
     unsigned casingContacts = 0, rollingSteps = 0;
+    V3 previous{}, vehicleNormal{};
+    const void *vehicle = nullptr;
+    uint64_t vehicleStep = 0;
+    unsigned wheel = 0;
+    float vehicleDepth = 0.f;
+    bool seen = false, crossingReported = false;
 };
 std::unordered_map<uint32_t, PropContact> g_propContacts;
+unsigned g_casingCrossingsLogged;
 struct RaySample { unsigned count; V3 start, direction; float limit; bool found; };
 RaySample g_lastRay{};
 
@@ -902,6 +910,7 @@ void ResetProps(bool reinstall) {
     g_props.clear();
     g_propVisuals.clear();
     g_propContacts.clear();
+    g_casingCrossingsLogged = 0;
     if (reinstall) InstallProps();
 }
 bool OwnsPropVisual(void *visual) { return g_propVisuals.contains(visual); }
@@ -953,15 +962,61 @@ void CasingContact(JPH::BodyID body, JPH::BodyID other, bool staticSupport, V3 n
     if (staticSupport && normal.y > contact.support.y) contact.support = normal;
 }
 
+void TraceCasingVehicle(JPH::BodyID body, const void *vehicle, unsigned wheel, float depth, V3 normal) {
+    if (!ground_trace::enabled) return;
+    const auto it = g_propContacts.find(body.GetIndexAndSequenceNumber());
+    if (it == g_propContacts.end()) return;
+    auto &contact = it->second;
+    if (contact.vehicleStep == ground_trace::step && depth <= contact.vehicleDepth) return;
+    contact.vehicleStep = ground_trace::step;
+    contact.vehicle = vehicle;
+    contact.wheel = wheel;
+    contact.vehicleDepth = depth;
+    contact.vehicleNormal = normal;
+}
+
+static void TraceCasingFloor(JPH::BodyID id, PropContact &contact, float dt) {
+    constexpr unsigned maxCrossingSamples = 32;
+    if (contact.crossingReported || g_casingCrossingsLogged >= maxCrossingSamples) return;
+    auto &bodies = jolt_world::Bodies();
+    const auto at = jolt_world::ToWorld(V(bodies.GetCenterOfMassPosition(id)));
+    if (contact.seen && contact.vehicle && ground_trace::step - contact.vehicleStep <= 12 &&
+        contact.previous.y > at.y) {
+        const auto radius = g_props.at(contact.frame).model->casing.radius;
+        const auto from = V3{at.x, contact.previous.y + radius, at.z};
+        const auto to = at - V3{0, radius, 0};
+        const auto floor = ground_trace::SolverFloor(from, to);
+        if (floor.found && floor.normal.y > .5f && contact.previous.y >= floor.point.y - radius &&
+            at.y < floor.point.y - radius) {
+            const auto native = ground_trace::NativeFloor(from, to);
+            const auto show = ground_trace::Show;
+            mod::Log("casing floor crossing: body=%08X frame=%p step=%llu dt=%.5f substeps=%d update_error=%u "
+                     "before=%s after=%s velocity=%s support=%s car=%p wheel=%u car_step=%llu car_depth=%.5f "
+                     "car_normal=%s solver=%s native=%s", id.GetIndexAndSequenceNumber(), contact.frame,
+                     static_cast<unsigned long long>(ground_trace::step), dt, ground_trace::substeps,
+                     ground_trace::updateError, show(contact.previous).c_str(), show(at).c_str(),
+                     show(V(bodies.GetLinearVelocity(id))).c_str(), show(contact.support).c_str(),
+                     contact.vehicle, contact.wheel, static_cast<unsigned long long>(contact.vehicleStep),
+                     contact.vehicleDepth, show(contact.vehicleNormal).c_str(),
+                     floor.Describe().c_str(), native.Describe().c_str());
+            contact.crossingReported = true;
+            ++g_casingCrossingsLogged;
+        }
+    }
+    contact.seen = true;
+    contact.previous = at;
+}
+
 void ResistCasingRoll(float dt) {
     if (g_propContacts.empty()) return;
     auto &bodies = jolt_world::Bodies();
     const auto gravity = jolt_world::System()->GetGravity();
     constexpr float rollingResistance = .075f;
     for (auto &[key, contact] : g_propContacts) {
+        const JPH::BodyID id(key);
+        if (ground_trace::enabled && bodies.IsActive(id)) TraceCasingFloor(id, contact, dt);
         const auto support = J(contact.support);
         contact.support = {};
-        const JPH::BodyID id(key);
         if (support.GetY() <= .5f || !bodies.IsActive(id)) continue;
         const auto &prop = g_props.at(contact.frame);
         const auto &casing = prop.model->casing;
