@@ -1543,3 +1543,12 @@ cylinder provider. Both retail labs verified the keyboard shortcut, a
 second upward-facing spawn and the shared debris cap. The tested host and
 provider were installed together in Mafia10Fixes.
 [Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--camera-relative-casing-cube-hotkey).
+
+## 2026-12-07 — Three-metre casing cube and accumulation
+
+Ctrl+Shift+F9 places the centre three metres along the rendered aim.
+The loader retains spawned and ejected casings for the mission. Both retail
+labs verified the distance while looking level and upward and retained all
+150 cylindrical bodies after three presses. The verified pair is installed
+in Mafia10Fixes.
+[Loader validation and rollback](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--three-metre-casing-cube-and-accumulation).

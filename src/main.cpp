@@ -62,7 +62,7 @@ void SpawnCasingCube(void *) {
     const V3 right = Norm(sideRay - forward * Dot(sideRay, forward), {});
     if (Len(right) == 0.f) return;
     const V3 up = Cross(forward, right);
-    const V3 centre = V3{eye[0], eye[1], eye[2]} + forward;
+    const V3 centre = V3{eye[0], eye[1], eye[2]} + forward * 3.f;
 
     constexpr int sideCells = 4;
     constexpr int halfCells = sideCells * sideCells * sideCells / 2;
