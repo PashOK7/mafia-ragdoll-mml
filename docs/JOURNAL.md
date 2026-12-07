@@ -1586,3 +1586,23 @@ Optional ground-contact tracing records the original pose, the first
 crossing and the source of the solver support. It identified a separate
 stale scenery model for the intact booth in both retail builds.
 [Booth measurements and installation](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--loose-rigid-model-surfaces-shots-and-shadows).
+
+## 2026-12-07 — Contacts with moving vehicle meshes
+
+Jolt's linear cast is driven by the cast body's translation. A road or rail
+vehicle's posed mesh could move through a sleeping loose body between
+contact samples. Query loose bodies along the vehicle's motion and sweep
+their existing colliders in the vehicle frame. Subdivide angular motion
+for the shape queries. Feed the first approaching manifold outside Jolt's
+usual speculative range to its constraint solver for that update. Preserve
+the entry normal while validating the pair, including when a cast of the
+item against the already-advanced vehicle reports a separating hit from
+the other side of a panel. Car mass, ordinary floor contacts and the
+world's step schedule stay in the shared solver. Cartridge cases use their
+existing fitted cylinder in the sweep.
+
+The world-step fixture reproduces the missed contacts with a model-cooked
+4 mm panel and a sleeping cylinder. Both bodies receive contact from a
+road vehicle at 23 and 35 m/s, a kinematic rail vehicle, and a vehicle
+rotating in place. The off-path body remains stationary.
+[Live checks and measurements](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--loose-rigid-contacts-with-moving-vehicles).

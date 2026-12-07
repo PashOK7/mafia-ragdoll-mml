@@ -25,10 +25,14 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstdarg>
 #include <cstdio>
 #include <memory>
@@ -45,6 +49,38 @@ struct OccupantCabin { const void *car; bool railway; };
 std::unordered_map<uint64_t, OccupantCabin> g_occupantCabins; // refreshed by the solver before each step
 std::unordered_map<uint64_t, RailwayStep> g_railwayContacts;
 #define JLOG(...) (g_log ? g_log(__VA_ARGS__) : (void)0)
+
+// Immutable while Update runs. The certified first surface remains the
+// reference for this pair even when Jolt casts the item at the car's end pose.
+std::unordered_map<uint64_t, JPH::Vec3> g_sweptVehicleNormals;
+float g_sweptContactSpeedTolerance;
+
+uint64_t SweptVehiclePair(const JPH::Body &vehicle, const JPH::Body &item) {
+    return (uint64_t(vehicle.GetID().GetIndexAndSequenceNumber()) << 32) |
+           item.GetID().GetIndexAndSequenceNumber();
+}
+
+JPH::ValidateResult ValidateVehicleSweep(const JPH::Body &a, const JPH::Body &b,
+                                        JPH::RVec3Arg base, const JPH::CollideShapeResult &result) {
+    if (g_sweptVehicleNormals.empty()) return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+    const bool itemFirst = a.GetObjectLayer() == kLooseItem;
+    if (!itemFirst && b.GetObjectLayer() != kLooseItem)
+        return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+    const auto &item = itemFirst ? a : b;
+    const auto &car = itemFirst ? b : a;
+    const auto swept = g_sweptVehicleNormals.find(SweptVehiclePair(car, item));
+    if (swept == g_sweptVehicleNormals.end()) return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+    const auto expected = car.GetRotation() * swept->second;
+    const auto axis = result.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero());
+    const auto outward = itemFirst ? -axis : axis;
+    if (outward.Dot(expected) < 0.f) {
+        const auto point = base + (result.mContactPointOn1 + result.mContactPointOn2) * .5f;
+        const auto relative = item.GetPointVelocity(point) - car.GetPointVelocity(point);
+        if (relative.Dot(outward) >= -g_sweptContactSpeedTolerance)
+            return JPH::ValidateResult::RejectContact;
+    }
+    return JPH::ValidateResult::AcceptContact;
+}
 
 
 double Now() {
@@ -235,7 +271,7 @@ public:
     }
     // A body passing through a car's hull (SetPassThrough) does not meet that car's hull bodies; it meets the car's
     // cabin, which is not one of them.
-    JPH::ValidateResult OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg, const JPH::CollideShapeResult &) override {
+    JPH::ValidateResult OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg base, const JPH::CollideShapeResult &result) override {
         const std::lock_guard lock(m_state);
         if (a.IsDynamic() && b.IsDynamic() && bool(a.GetUserData())!=bool(b.GetUserData())) {
             const auto &loose=a.GetUserData() ? b : a;
@@ -253,7 +289,7 @@ public:
             }
         }
         if (!g_passCar.empty() && (Passes(a, b) || Passes(b, a))) return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
-        return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+        return ValidateVehicleSweep(a, b, base, result);
     }
 private:
     // Jolt can report different pairs concurrently. The callbacks share contact records
@@ -1351,6 +1387,179 @@ std::string PersonPushState() {
                g_pushStats.peakForce, g_personForce, g_pushStats.maxPartMass);
 }
 
+namespace {
+
+float AngularSurfaceSpeed(const JPH::Body &body) {
+    const auto &bounds = body.GetWorldSpaceBounds();
+    const JPH::Vec3 com = JPH::Vec3(body.GetCenterOfMassPosition());
+    const JPH::Vec3 radius = JPH::Vec3::sMax((bounds.mMin - com).Abs(), (bounds.mMax - com).Abs());
+    return radius.Length() * body.GetAngularVelocity().Length();
+}
+
+// A swept contact is a speculative, unilateral velocity constraint. Use a
+// Jolt constraint so it is solved with floor contacts, props and the car's
+// own mass and inertia, within the ordinary world step.
+class SweptVehicleContact final : public JPH::TwoBodyConstraint {
+public:
+    SweptVehicleContact(JPH::Body &vehicle, JPH::Body &item, JPH::Vec3Arg carPoint,
+                        JPH::Vec3Arg itemPoint, JPH::Vec3Arg normal, float slop)
+        : TwoBodyConstraint(vehicle, item, JPH::DistanceConstraintSettings()),
+          carPoint_(carPoint), itemPoint_(itemPoint), normal_(normal), slop_(slop) {}
+
+    JPH::EConstraintSubType GetSubType() const override { return JPH::EConstraintSubType::User1; }
+    JPH::Mat44 GetConstraintToBody1Matrix() const override { return JPH::Mat44::sTranslation(carPoint_); }
+    JPH::Mat44 GetConstraintToBody2Matrix() const override { return JPH::Mat44::sTranslation(itemPoint_); }
+    JPH::Ref<JPH::ConstraintSettings> GetConstraintSettings() const override { return {}; }
+
+    void NotifyShapeChanged(const JPH::BodyID &id, JPH::Vec3Arg shift) override {
+        (id == mBody1->GetID() ? carPoint_ : itemPoint_) -= shift;
+    }
+    void ResetWarmStart() override { axis_.Deactivate(); }
+    void SetupVelocityConstraint(float time) override { Prepare(1.f / time); }
+    void WarmStartVelocityConstraint(float ratio) override {
+        if (axis_.IsActive()) axis_.WarmStart(*mBody1, *mBody2, worldNormal_, ratio);
+    }
+    bool SolveVelocityConstraint(float) override {
+        return axis_.IsActive() &&
+            axis_.SolveVelocityConstraint(*mBody1, *mBody2, worldNormal_, 0.f, FLT_MAX);
+    }
+    bool SolvePositionConstraint(float, float baumgarte) override {
+        const float error = Prepare(0.f) + slop_;
+        return error < 0.f && axis_.IsActive() &&
+            axis_.SolvePositionConstraint(*mBody1, *mBody2, worldNormal_, error, baumgarte);
+    }
+#ifdef JPH_DEBUG_RENDERER
+    void DrawConstraint(JPH::DebugRenderer *) const override {}
+#endif
+
+private:
+    float Prepare(float inverseTime) {
+        worldNormal_ = mBody1->GetRotation() * normal_;
+        const auto carPoint = mBody1->GetCenterOfMassTransform() * carPoint_;
+        const auto itemPoint = mBody2->GetCenterOfMassTransform() * itemPoint_;
+        const auto midpoint = (carPoint + itemPoint) * .5f;
+        const float gap = JPH::Vec3(itemPoint - carPoint).Dot(worldNormal_);
+        axis_.CalculateConstraintProperties(*mBody1, JPH::Vec3(midpoint - mBody1->GetCenterOfMassPosition()),
+                                            *mBody2, JPH::Vec3(midpoint - mBody2->GetCenterOfMassPosition()),
+                                            worldNormal_, std::max(0.f, gap - slop_) * inverseTime);
+        return gap;
+    }
+
+    JPH::Vec3 carPoint_, itemPoint_, normal_, worldNormal_;
+    float slop_;
+    JPH::AxisConstraintPart axis_;
+};
+
+JPH::Quat RotationOver(const JPH::Body &body, float time) {
+    const auto velocity = body.GetAngularVelocity();
+    const float speed = velocity.Length();
+    return speed > 0.f ? JPH::Quat::sRotation(velocity / speed, speed * time) : JPH::Quat::sIdentity();
+}
+
+void CollectVehicleSweep(JPH::Body &vehicle, JPH::Body &item, float dt, float contactRange,
+                         float angularTravel, float slop, std::vector<JPH::Constraint *> &contacts) {
+    const auto carCentre = vehicle.GetCenterOfMassPosition();
+    const auto itemCentre = item.GetCenterOfMassPosition();
+    const auto carInverse = vehicle.GetRotation().Conjugated();
+    const auto relativeSpeed = item.GetLinearVelocity() - vehicle.GetLinearVelocity();
+    const auto surface = vehicle.GetTransformedShape();
+    const int segments = std::max(1, (int)std::ceil(angularTravel / contactRange));
+    const auto relativePosition = [&](float time, JPH::QuatArg carTurn) {
+        return carCentre + carTurn * (JPH::Vec3(itemCentre - carCentre) + relativeSpeed * time);
+    };
+    JPH::RVec3 at = itemCentre;
+    JPH::Quat carTurn = JPH::Quat::sIdentity();
+    JPH::ShapeCastSettings settings;
+    settings.mUseShrunkenShapeAndConvexRadius = true;
+    settings.mCollectFacesMode = JPH::ECollectFacesMode::CollectFaces;
+    for (int i = 0; i < segments; ++i) {
+        const float time = dt * i / segments;
+        const float nextTime = dt * (i + 1) / segments;
+        const auto rotation = carTurn * RotationOver(item, time) * item.GetRotation();
+        const auto nextTurn = RotationOver(vehicle, nextTime).Conjugated();
+        const auto next = relativePosition(nextTime, nextTurn);
+        const JPH::Vec3 advance = JPH::Vec3(next - at);
+        if (!advance.IsNearZero()) {
+            const JPH::RShapeCast cast(item.GetShape(), JPH::Vec3::sOne(),
+                JPH::RMat44::sRotationTranslation(rotation, at), advance);
+            JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
+            settings.mActiveEdgeMovementDirection = advance;
+            surface.CastShape(cast, settings, carCentre, hit);
+            if (hit.HadHit()) {
+                const auto &r = hit.mHit;
+                const auto normal = (-r.mPenetrationAxis).NormalizedOr(JPH::Vec3::sZero());
+                const auto backToItem = rotation.Conjugated();
+                const JPH::Vec3 itemTranslation = JPH::Vec3(at - carCentre) + advance * r.mFraction;
+                const auto carNormal = carInverse * normal;
+                const auto firstContact = contacts.size();
+                const auto add = [&](JPH::Vec3Arg pItem, JPH::Vec3Arg pCar) {
+                    const auto itemPoint = backToItem * (pItem - itemTranslation);
+                    const auto carPoint = carInverse * pCar;
+                    const float gap = (JPH::Vec3(itemCentre - carCentre) +
+                                       item.GetRotation() * itemPoint - pCar).Dot(normal);
+                    if (gap > contactRange)
+                        contacts.push_back(new SweptVehicleContact(vehicle, item, carPoint, itemPoint, carNormal, slop));
+                };
+                if (normal.Dot(advance) >= 0.f) return;
+                JPH::ContactPoints onItem, onVehicle;
+                JPH::ManifoldBetweenTwoFaces(r.mContactPointOn1, r.mContactPointOn2, -normal, contactRange,
+                    r.mShape1Face, r.mShape2Face, onItem, onVehicle JPH_IF_DEBUG_RENDERER(, carCentre));
+                JPH::PruneContactPoints(-normal, onItem, onVehicle JPH_IF_DEBUG_RENDERER(, carCentre));
+                for (JPH::uint p = 0; p < onItem.size(); ++p) add(onItem[p], onVehicle[p]);
+                if (onItem.empty()) add(r.mContactPointOn1, r.mContactPointOn2);
+                if (contacts.size() != firstContact)
+                    g_sweptVehicleNormals.emplace(SweptVehiclePair(vehicle, item), carNormal);
+                return;
+            }
+        }
+        at = next;
+        carTurn = nextTurn;
+    }
+}
+
+std::vector<JPH::Constraint *> VehicleSweptContacts(float dt, int steps) {
+    const auto &locks = g_w->system->GetBodyLockInterfaceNoLock();
+    const auto &query = g_w->system->GetBroadPhaseQuery();
+    const auto &settings = g_w->system->GetPhysicsSettings();
+    const float contactRange = settings.mSpeculativeContactDistance;
+    const JPH::SpecifiedBroadPhaseLayerFilter moving(BP::kMoving);
+    const JPH::SpecifiedObjectLayerFilter loose(kLooseItem);
+    std::vector<JPH::Constraint *> contacts;
+    for (const auto &[vehicleID, owner] : g_carOfBody) {
+        JPH::BodyLockWrite lock(locks, JPH::BodyID(vehicleID));
+        auto &car = lock.GetBody();
+        const JPH::Vec3 advance = car.GetLinearVelocity() * dt;
+        const float carTurn = AngularSurfaceSpeed(car) * dt;
+        if (advance.Length() + carTurn <= contactRange * steps) continue;
+
+        JPH::AABox bounds = car.GetWorldSpaceBounds();
+        JPH::AABox end = bounds;
+        end.Translate(advance);
+        bounds.Encapsulate(end);
+        bounds.ExpandBy(JPH::Vec3::sReplicate(carTurn));
+        const auto visit = [&](JPH::BodyID id) {
+            const auto pass = g_passCar.find(id.GetIndexAndSequenceNumber());
+            if (pass != g_passCar.end() && pass->second == owner) return;
+            JPH::BodyLockWrite candidate(locks, id);
+            auto &item = candidate.GetBody();
+            if (!item.IsDynamic() || item.IsSensor()) return;
+            const float turn = carTurn + AngularSurfaceSpeed(item) * dt;
+            const float relative = (item.GetLinearVelocity() * dt - advance).Length();
+            if (relative + turn > contactRange * steps)
+                CollectVehicleSweep(car, item, dt, contactRange, turn, settings.mPenetrationSlop, contacts);
+        };
+        struct Candidates final : JPH::CollideShapeBodyCollector {
+            explicit Candidates(const decltype(visit) &visitor) : visit(visitor) {}
+            void AddHit(const JPH::BodyID &hit) override { visit(hit); }
+            const decltype(visit) &visit;
+        } collector(visit);
+        query.CollideAABox(bounds, collector, moving, loose);
+    }
+    return contacts;
+}
+
+} // namespace
+
 void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, void (*attachSeats)()) {
     g_driverContacts.clear();
     g_carContacts.clear();
@@ -1374,14 +1583,24 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     ApplyCabins(dt, dt, movers);
     if (attachSeats) attachSeats();
     if (dt <= 0) { g_occupantCabins.clear(); return; }
-    const int collisionSteps = std::clamp((int)std::ceil(dt * substepsPerSecond - 1e-3f), 1, maxCollisionSteps);
+    const int ordinarySteps = std::clamp((int)std::ceil(dt * substepsPerSecond - 1e-3f), 1, maxCollisionSteps);
     double t0 = Now();
     RememberVelocities();
     ApplyPersonPushes(dt);
     ApplyWater(dt);
     for (auto &entry : g_holder) entry.second.touching = false;
+    const int collisionSteps = ordinarySteps;
+    auto sweptContacts = VehicleSweptContacts(dt, collisionSteps);
+    if (!sweptContacts.empty()) {
+        g_sweptContactSpeedTolerance = g_w->system->GetPhysicsSettings().mPenetrationSlop * collisionSteps / dt;
+        g_w->system->AddConstraints(sweptContacts.data(), (int)sweptContacts.size());
+    }
     if (ground_trace::enabled) ground_trace::BeginStep(collisionSteps);
     JPH::EPhysicsUpdateError e = g_w->system->Update(dt, collisionSteps, g_w->temp.get(), g_w->jobs.get());
+    if (!sweptContacts.empty()) {
+        g_w->system->RemoveConstraints(sweptContacts.data(), (int)sweptContacts.size());
+        g_sweptVehicleNormals.clear();
+    }
     if (ground_trace::enabled) ground_trace::updateError = static_cast<unsigned>(e);
     model_physics::ResistCasingRoll(dt);
     // Restoring collisions while the driver overlaps Tommy can prop up the

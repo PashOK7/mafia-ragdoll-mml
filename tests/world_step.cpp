@@ -12,6 +12,7 @@
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Jolt.h>
@@ -306,6 +307,71 @@ static bool VehicleSurfaceTest() {
     return std::abs(height - .55f) < .02f;
 }
 
+static bool SweptLooseItemsTest(float speed, float dt, bool railway, float yaw = 0.f) {
+    using namespace JPH;
+    const V3 v[] = {{-1,-.4f,-.03f},{1,-.4f,-.03f},{1,.4f,-.03f},{-1,.4f,-.03f},
+                    {-1,-.4f,0},{1,-.4f,0},{1,.4f,0},{-1,.4f,0}};
+    const unsigned faces[][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},
+                                 {3,7,6,2},{0,4,7,3},{1,2,6,5}};
+    std::vector<std::vector<V3>> model(1);
+    for (const auto &f : faces)
+        for (auto index : {f[0], f[1], f[2], f[0], f[2], f[3]})
+            model[0].push_back(v[index]);
+    smoke::Mover car;
+    car.kind = smoke::Mover::HULL;
+    car.key = &car;
+    car.mass = railway ? 0.f : 1500.f;
+    car.c = {16,10,0};
+    car.ax[0] = {1,0,0}; car.ax[1] = {0,1,0}; car.ax[2] = {0,0,1};
+    car.hullParts = &model;
+    car.hullAsMesh = railway;
+    car.hull = &model[0];
+    car.hullExterior = 0;
+    car.hullIsTriangles = true;
+    car.shapeVersion = 1;
+
+    const model_physics::Surface face{
+        {{-.16f,-.08f,0},{.16f,-.08f,0},{.16f,.08f,0},{-.16f,.08f,0}},
+        {0,1,2,0,2,3}};
+    const auto panel = model_physics::Cook(face, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
+    if (!panel) return false;
+    const RefConst<Shape> cylinder = new CylinderShape(.026f, .009f, 0.f);
+    auto &bodies = jolt_world::Bodies();
+    const auto add = [&](const Shape *shape, float x, float y, float z) {
+        BodyCreationSettings body(shape, RVec3(x,y,z), Quat::sIdentity(), EMotionType::Dynamic, jolt_world::kLooseItem);
+        body.mGravityFactor = 0.f;
+        body.mMotionQuality = EMotionQuality::LinearCast;
+        return bodies.CreateAndAddBody(body, EActivation::DontActivate);
+    };
+    const auto plank = add(panel->collider, 15.5f, 10, .1f);
+    const auto casing = add(cylinder, 16.5f, 10, yaw == 0.f ? .1f : -.1f);
+    const auto clear = add(panel->collider, 16, 10.6f, .1f);
+    jolt_world::Step(dt, {car}, nullptr);
+    car.c.z += speed * dt;
+    car.ax[0] = {std::cos(yaw), 0, -std::sin(yaw)};
+    car.ax[2] = {std::sin(yaw), 0, std::cos(yaw)};
+    jolt_world::Step(dt, {car}, nullptr);
+
+    bool ok = true;
+    for (const auto id : {plank, casing, clear}) {
+        const auto z = bodies.GetPosition(id).GetZ();
+        const auto vz = bodies.GetLinearVelocity(id).GetZ();
+        std::printf("Swept %s %.0f m/s, yaw %.2f rad @ %.0f Hz: %s z %.3f, vz %.3f m/s; target %.3f\n",
+                    railway ? "tram" : "car", speed, yaw, 1.f / dt,
+                    id == plank ? "panel" : id == casing ? "cylinder" : "clear", z, vz, car.c.z);
+        if (id == clear) ok &= std::abs(z - .1f) < .001f;
+        else if (yaw == 0.f) ok &= vz > .5f * speed && z + .015f > car.c.z;
+        else {
+            const float direction = id == plank ? 1.f : -1.f;
+            ok &= z * direction > .15f && vz * direction > 1.f;
+        }
+        bodies.RemoveBody(id);
+        bodies.DestroyBody(id);
+    }
+    jolt_world::Step(dt, {}, nullptr);
+    return ok;
+}
+
 int main(int, char **) {
     static MmlMeshPiece input[2]{};
     static MmlShape slabs[3]{};
@@ -354,6 +420,11 @@ int main(int, char **) {
         return 1;
     }
     if (!VehicleSurfaceTest()) return 1;
+    bool swept = SweptLooseItemsTest(23, 1.f / 60.f, false);
+    swept &= SweptLooseItemsTest(35, 1.f / 30.f, false);
+    swept &= SweptLooseItemsTest(23, 1.f / 60.f, true);
+    swept &= SweptLooseItemsTest(0, 1.f / 30.f, false, .6f);
+    if (!swept) return 1;
     if (!CabinPanelTest(false) || !CabinPanelTest(true) ||
         !CabinPanelTest(false, true) || !CabinPanelTest(true, true)) {
         std::puts("FAIL: cabin panel must return an overlapping limb inward and keep the gap open");
