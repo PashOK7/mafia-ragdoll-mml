@@ -1635,3 +1635,18 @@ rolling resistance. The bounded incident record contains numeric state and
 contact IDs. `debug_rigid_draw` displays the nearby Jolt colliders from the
 actual shape triangles and solver pose. Both settings default to off.
 [Reproduction and validation](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--non-finite-rigid-bodies-during-vehicle-contact).
+
+## 2026-12-07 — Solid concave model collision and native crate handoff
+
+Closed concave model components are partitioned by their own surface
+planes into convex cells. The cooker checks the summed cell volume
+against the authored surface before accepting the collider. The open
+roof fixture keeps its opening and the closed concave bin fixture keeps
+its recess, solid walls and floor.
+
+The loader hands over the native `C_box_new` class through the existing
+rigid provider. Both retail labs transferred the mission 11 crate stack,
+recorded ragdoll contact and restored its native primitives on unload.
+The native `popel01` barrel uses 12 solid convex cells with its authored
+volume and moves clear on a Thunderbird impact.
+[Retail results](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--native-crates-and-solid-concave-props-in-jolt).

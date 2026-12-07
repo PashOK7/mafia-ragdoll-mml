@@ -9,6 +9,8 @@
 #include "model_physics.h"
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -79,6 +81,39 @@ static bool ModelSurfaceTest(model_physics::RigidContact contactType) {
     }
     DestroyRigid(body);
     return clear && strike && reacted && contact;
+}
+
+static bool ClosedConcaveContactTest() {
+    using namespace JPH;
+    using namespace model_physics;
+    Surface bin;
+    // The top recess is open to the air, with a bottom and solid walls.
+    for (const auto [radius, height] : std::array<std::pair<float, float>, 4>{{{1.f,0.f},{1.f,1.f},{.6f,1.f},{.6f,.35f}}}) {
+        bin.vertices.insert(bin.vertices.end(), {{-radius,height,-radius},{radius,height,-radius},
+                                                 {radius,height,radius},{-radius,height,radius}});
+    }
+    for (uint32_t ring = 0; ring < 3; ++ring) for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t a = ring * 4 + i, b = ring * 4 + (i + 1) % 4;
+        bin.indices.insert(bin.indices.end(), {a,a+4,b+4,a,b+4,b});
+    }
+    bin.indices.insert(bin.indices.end(), {0,1,2,0,2,3,12,14,13,12,15,14});
+    const auto model = Cook(bin, Kind::Rigid);
+    if (!model) {
+        std::puts("FAIL: watertight concave bin did not cook");
+        return false;
+    }
+    const auto &shape = *model->collider;
+    const auto contains = [&](Vec3Arg p) {
+        AnyHitCollisionCollector<CollidePointCollector> hit;
+        shape.CollidePoint(p - shape.GetCenterOfMass(), SubShapeIDCreator{}, hit);
+        return hit.HadHit();
+    };
+    const float volume = shape.GetVolume();
+    const bool floor = contains(Vec3(0,.15f,0)), wall = contains(Vec3(.8f,.8f,0));
+    const bool recess = contains(Vec3(0,.8f,0)), outside = contains(Vec3(1.05f,.8f,0));
+    std::printf("Closed concave bin: volume %.5f, floor %d, wall %d, recess %d, outside %d\n",
+                volume, floor, wall, recess, outside);
+    return std::abs(volume - 3.064f) < .001f && floor && wall && !recess && !outside;
 }
 
 static bool OpenRoofContactTest() {
@@ -414,7 +449,7 @@ int main(int, char **) {
     }
     std::string error;
     if (!jolt_world::Start(nullptr, {}, &error)) { std::puts(error.c_str()); return 1; }
-    if (!OpenRoofContactTest()) return 1;
+    if (!OpenRoofContactTest() || !ClosedConcaveContactTest()) return 1;
     if (!ModelSurfaceTest(model_physics::RigidContact::Solid) || !ModelSurfaceTest(model_physics::RigidContact::Shell)) {
         std::puts("FAIL: both contact policies must merge coplanar faces, preserve openings and receive off-centre shots");
         return 1;

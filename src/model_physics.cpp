@@ -3,6 +3,7 @@
 #include "ground_trace.h"
 #include "jolt_world.h"
 #include "mod.h"
+#include "solid_cells.h"
 #include "model_skeleton.h"
 #include <Jolt/Geometry/RayTriangle.h>
 #include <Jolt/Geometry/Triangle.h>
@@ -206,28 +207,29 @@ void CookShellParts(std::span<const Face> faces, float thickness, JPH::StaticCom
     }
 }
 
-JPH::RefConst<JPH::Shape> ClosedConvexPart(std::span<const Face> faces) {
-    if (faces.size() < 4) return {};
+bool IsClosed(std::span<const Face> faces) {
+    if (faces.size() < 4) return false;
     using VertexKey = std::array<float, 3>;
     using Edge = std::array<VertexKey, 2>;
     std::map<Edge, std::array<unsigned, 2>> edges;
-    std::vector<V3> points;
-    points.reserve(faces.size() * 3);
     for (const auto &face : faces) {
-        points.insert(points.end(), face.begin(), face.end());
         for (size_t i = 0; i < face.size(); ++i) {
             const auto a = face[i], b = face[(i + 1) % face.size()];
             Edge edge{{{a.x, a.y, a.z}, {b.x, b.y, b.z}}};
             const bool reversed = edge[1] < edge[0];
             if (reversed) std::swap(edge[0], edge[1]);
-            if (++edges[edge][reversed] > 1) return {};
+            if (++edges[edge][reversed] > 1) return false;
         }
     }
-    // A convex envelope is the authored volume only if the triangles close
-    // it and every face lies on its boundary. An open box passes the plane
-    // test, but enclosing it would put collision across its missing side.
-    for (const auto &[_, directions] : edges)
-        if (directions[0] != 1 || directions[1] != 1) return {};
+    return std::ranges::all_of(edges, [](const auto &entry) {
+        return entry.second[0] == 1 && entry.second[1] == 1;
+    });
+}
+
+JPH::RefConst<JPH::Shape> ClosedConvexPart(std::span<const Face> faces) {
+    std::vector<V3> points;
+    points.reserve(faces.size() * 3);
+    for (const auto &face : faces) points.insert(points.end(), face.begin(), face.end());
     auto shape = Hull(points, 0.f);
     if (!shape || shape->GetVolume() < 1e-10f) return {};
     const auto *hull = static_cast<const JPH::ConvexHullShape *>(shape.GetPtr());
@@ -242,11 +244,33 @@ JPH::RefConst<JPH::Shape> ClosedConvexPart(std::span<const Face> faces) {
     return shape;
 }
 
-void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
+bool CookSolidCells(std::span<const Face> faces, JPH::StaticCompoundShapeSettings &parts) {
+    std::vector<std::array<solid_cells::Point, 3>> triangles;
+    triangles.reserve(faces.size());
+    for (const auto &[a, b, c] : faces)
+        triangles.push_back({{{a.x,a.y,a.z}, {b.x,b.y,b.z}, {c.x,c.y,c.z}}});
+    const auto solid = solid_cells::Decompose(triangles);
+    double volume = 0;
+    for (const auto &cell : solid.hulls) {
+        JPH::Array<JPH::Vec3> points;
+        points.reserve(cell.size());
+        for (auto p : cell) points.emplace_back(float(p.x), float(p.y), float(p.z));
+        JPH::ConvexHullShapeSettings settings(points, 0.f);
+        settings.mHullTolerance = 1e-5f;
+        const auto shape = settings.Create();
+        if (!shape.IsValid()) continue;
+        volume += shape.Get()->GetVolume();
+        parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape.Get());
+    }
+    // Verify that the cooked cells fill the authored closed volume.
+    return volume > 0 && std::abs(volume - solid.volume) <= solid.volume * 0.001;
+}
+
+bool CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
                     JPH::StaticCompoundShapeSettings &parts) {
     if (contact == RigidContact::Shell) {
         CookShellParts(faces, thickness, parts);
-        return;
+        return true;
     }
     // Weld across material seams. Disconnected panels keep their openings
     // instead of being wrapped by a single hull for the whole model.
@@ -269,11 +293,14 @@ void CookRigidParts(std::span<const Face> faces, float thickness, RigidContact c
     std::map<size_t, std::vector<Face>> components;
     for (size_t i = 0; i < faces.size(); ++i) components[root(i)].push_back(faces[i]);
     for (const auto &[_, component] : components) {
-        if (const auto shape = ClosedConvexPart(component))
-            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
-        else
+        if (!IsClosed(component))
             CookShellParts(component, thickness, parts);
+        else if (const auto shape = ClosedConvexPart(component))
+            parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
+        else if (!CookSolidCells(component, parts))
+            return false;
     }
+    return true;
 }
 
 bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fraction) {
@@ -381,7 +408,7 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact r
         model->collider = SkeletalContact(model->vertices, thickness * .5f);
     } else {
         JPH::StaticCompoundShapeSettings parts;
-        CookRigidParts(faces, thickness, rigidContact, parts);
+        if (!CookRigidParts(faces, thickness, rigidContact, parts)) return {};
         auto compound = parts.Create();
         if (compound.IsValid()) model->collider = compound.Get();
     }
