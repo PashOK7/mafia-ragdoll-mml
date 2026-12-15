@@ -74,7 +74,6 @@ public:
         bool SameBinding(const PoseSnap &other) const;
     };
     static bool Snapshot(void *model, const V3 *dir, PoseSnap *out, std::string *err, bool placed = false);
-    static bool ReferencePose(void *model, PoseSnap *out, std::string *err);
     // Bind to the freshly resolved frames in live. An earlier pose can supply the initial transforms.
     bool Init(void *key, void *model, const PoseSnap &live, std::string *err, const PoseSnap *start = nullptr);
     // Closest point of the body to a line (a bullet's path), world.

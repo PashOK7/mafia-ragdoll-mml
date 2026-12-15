@@ -19,8 +19,8 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
-#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaleHelpers.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -42,12 +42,15 @@ JPH::Vec3 J(V3 v) { return {v.x, v.y, v.z}; }
 V3 V(JPH::Vec3Arg v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
 bool Finite(V3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 constexpr size_t kMaxFaces = 4096;
+std::string g_lastSolidFailure = "null";
 
 struct Body {
     ModelPtr model;
     Response response;
     std::chrono::steady_clock::time_point created;
     unsigned shots = 0;
+    V3 previous{}, drawn{};
+    bool reportedGround = false;
     float lastShotImpulse = 0.f;
     void *impactFrame = nullptr;
     V3 impactPoint{}, impactNormal{};
@@ -207,6 +210,25 @@ void CookShellParts(std::span<const Face> faces, float thickness, JPH::StaticCom
     }
 }
 
+// Two sides of a flat panel can use different diagonals. Every edge then
+// has a mate even though the component encloses no solid volume.
+bool Coplanar(std::span<const Face> faces) {
+    const V3 origin = faces.front()[0];
+    V3 axis{}, normal{};
+    for (const auto &face : faces) for (V3 p : face) {
+        const auto d = p - origin;
+        if (Dot(d, d) > Dot(axis, axis)) axis = d;
+    }
+    for (const auto &face : faces) for (V3 p : face) {
+        const auto n = Cross(axis, p - origin);
+        if (Dot(n, n) > Dot(normal, normal)) normal = n;
+    }
+    const float tolerance = 8.f * std::numeric_limits<float>::epsilon() * Len(axis) * Len(normal);
+    for (const auto &face : faces) for (V3 p : face)
+        if (std::abs(Dot(normal, p - origin)) > tolerance) return false;
+    return true;
+}
+
 bool IsClosed(std::span<const Face> faces) {
     if (faces.size() < 4) return false;
     using VertexKey = std::array<float, 3>;
@@ -251,19 +273,56 @@ bool CookSolidCells(std::span<const Face> faces, JPH::StaticCompoundShapeSetting
         triangles.push_back({{{a.x,a.y,a.z}, {b.x,b.y,b.z}, {c.x,c.y,c.z}}});
     const auto solid = solid_cells::Decompose(triangles);
     double volume = 0;
+    unsigned invalid = 0;
     for (const auto &cell : solid.hulls) {
+        // Jolt rejects tiny triangles using an absolute area threshold.
+        // Build in a local frame with unit extent along each principal
+        // span. A long thin wedge also needs resolution across its thickness.
+        solid_cells::Point origin{};
+        for (auto p : cell) origin = origin + p;
+        origin = origin * (1.0 / cell.size());
+        using namespace solid_cells;
+        Point longest{}, perpendicular{};
+        for (auto p : cell) {
+            const auto v = p - origin;
+            if (Dot(v, v) > Dot(longest, longest)) longest = v;
+        }
+        for (auto p : cell) {
+            const auto v = Cross(longest, p - origin);
+            if (Dot(v, v) > Dot(perpendicular, perpendicular)) perpendicular = v;
+        }
+        if (!(Dot(perpendicular, perpendicular) > 0)) { ++invalid; continue; }
+        const auto x = Unit(longest), z = Unit(perpendicular), y = Cross(z, x);
+        const auto vector = [](Point p) { return JPH::Vec3(float(p.x), float(p.y), float(p.z)); };
+        const JPH::Mat44 basis(JPH::Vec4(vector(x), 0.f), JPH::Vec4(vector(y), 0.f),
+                               JPH::Vec4(vector(z), 0.f), JPH::Vec3::sZero());
+        const auto orientation = basis.GetQuaternion().Normalized();
+        const auto extent = [&](Point axis) {
+            double span = JPH::ScaleHelpers::cMinScale;
+            for (auto p : cell) span = std::max(span, std::abs(Dot(p - origin, axis)));
+            return span;
+        };
+        const auto sx = extent(x), sy = extent(y), sz = extent(z);
         JPH::Array<JPH::Vec3> points;
         points.reserve(cell.size());
-        for (auto p : cell) points.emplace_back(float(p.x), float(p.y), float(p.z));
+        for (auto p : cell) {
+            const auto v = p - origin;
+            points.emplace_back(float(Dot(v,x) / sx), float(Dot(v,y) / sy), float(Dot(v,z) / sz));
+        }
         JPH::ConvexHullShapeSettings settings(points, 0.f);
         settings.mHullTolerance = 1e-5f;
         const auto shape = settings.Create();
-        if (!shape.IsValid()) continue;
-        volume += shape.Get()->GetVolume();
-        parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape.Get());
+        if (!shape.IsValid()) { ++invalid; continue; }
+        JPH::RefConst<JPH::Shape> scaled = new JPH::ScaledShape(shape.Get(), vector({sx,sy,sz}));
+        volume += scaled->GetVolume();
+        parts.AddShape(vector(origin), orientation, scaled);
     }
     // Verify that the cooked cells fill the authored closed volume.
-    return volume > 0 && std::abs(volume - solid.volume) <= solid.volume * 0.001;
+    if (volume > 0 && std::abs(volume - solid.volume) <= solid.volume * 0.001) return true;
+    g_lastSolidFailure = Fmt("{\"faces\":%u,\"cells\":%u,\"mesh_volume\":%.12g,\"cooked_volume\":%.12g,"
+                             "\"partition_volume\":%.12g,\"invalid\":%u}",
+        unsigned(faces.size()), unsigned(solid.hulls.size()), solid.volume, volume, solid.partitionVolume, invalid);
+    return false;
 }
 
 bool CookRigidParts(std::span<const Face> faces, float thickness, RigidContact contact,
@@ -295,7 +354,15 @@ bool CookRigidParts(std::span<const Face> faces, float thickness, RigidContact c
     for (const auto &[_, component] : components) {
         if (!IsClosed(component))
             CookShellParts(component, thickness, parts);
-        else if (const auto shape = ClosedConvexPart(component))
+        else if (Coplanar(component)) {
+            // Give the sheet thickness once, regardless of which diagonal
+            // triangulates its reverse side.
+            const auto normal = [](const Face &f) { return Cross(f[1] - f[0], f[2] - f[0]); };
+            const auto side = normal(component.front());
+            std::vector<Face> sheet;
+            for (const auto &face : component) if (Dot(side, normal(face)) > 0) sheet.push_back(face);
+            CookShellParts(sheet, thickness, parts);
+        } else if (const auto shape = ClosedConvexPart(component))
             parts.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shape);
         else if (!CookSolidCells(component, parts))
             return false;
@@ -303,9 +370,9 @@ bool CookRigidParts(std::span<const Face> faces, float thickness, RigidContact c
     return true;
 }
 
-bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fraction) {
+bool RayBody(JPH::BodyID id, const Body &body, V3 from, V3 delta, float *fraction) {
     auto &bodies = jolt_world::Bodies();
-    if (model.casing.radius > 0.f) {
+    if (body.model->casing.radius > 0.f) {
         JPH::RayCastResult hit;
         hit.mFraction = *fraction;
         const JPH::RRayCast ray{J(jolt_world::ToJolt(from)), J(delta)};
@@ -316,6 +383,7 @@ bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fract
     JPH::RVec3 pos;
     JPH::Quat rotation;
     bodies.GetPositionAndRotation(id, pos, rotation);
+    if (body.response.nativeGroundSupport) pos = J(jolt_world::ToJolt(body.drawn));
     const auto inverse = rotation.Conjugated();
     const auto start = inverse * (J(jolt_world::ToJolt(from)) - pos);
     const JPH::RayCast ray{start, inverse * J(delta)};
@@ -323,7 +391,7 @@ bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fract
     settings.SetBackFaceMode(JPH::EBackFaceMode::CollideWithBackFaces);
     JPH::ClosestHitCollisionCollector<JPH::CastRayCollector> collector;
     collector.UpdateEarlyOutFraction(*fraction);
-    model.triangles->CastRay(ray, settings, {}, collector);
+    body.model->triangles->CastRay(ray, settings, {}, collector);
     if (!collector.HadHit() || collector.mHit.mFraction >= *fraction) return false;
     *fraction = collector.mHit.mFraction;
     return true;
@@ -331,64 +399,74 @@ bool RayBody(JPH::BodyID id, const Model &model, V3 from, V3 delta, float *fract
 
 // A flexible accessory can store energy under compression and rebound.
 // Rigid items transfer the incident impulse through the solver contacts.
+float Support(const Model &model,JPH::QuatArg rotation,V3 normal) {
+    const V3 local=V(rotation.Conjugated()*J(normal));
+    float reach=0.f;
+    for (const auto &vertex:model.supportVertices) reach=std::max(reach,-Dot(local,vertex));
+    return reach*model.supportScale;
+}
+
+bool StaticFloor(V3 from,V3 to,MmlHit &hit) {
+    return mod::H->world_ray(mod::M,&from.x,&to.x,MML_WORLD_STATIC,nullptr,&hit) &&
+           hit.normal[1]>.5f && (hit.flags>>24)!=31 && (hit.flags>>24)!=44;
+}
+
+float DrawClearance(const Model &model,V3 pos,JPH::QuatArg q) {
+    const float low=pos.y-Support(model,q,{0,1,0});
+    MmlHit ground{};
+    if (!StaticFloor(pos+V3{0,.025f,0},{pos.x,low-.045f,pos.z},ground)) return 0;
+    constexpr float gap=.004f;
+    const V3 normal{ground.normal[0],ground.normal[1],ground.normal[2]};
+    const V3 surface{ground.pos[0],ground.pos[1],ground.pos[2]};
+    float lift=(Support(model,q,normal)+gap-Dot(pos-surface,normal))/normal.y;
+
+    // At a slope change the central ray's plane can miss a low edge.
+    // Probe the lowest rendered point in each quadrant of the footprint.
+    std::array<V3,4> lowest{};
+    std::array<bool,4> found{};
+    for (const auto &v:model.supportVertices) {
+        const V3 offset=V(q*J(v))*model.supportScale;
+        const unsigned quadrant=(offset.x>=0 ? 1u : 0u)+(offset.z>=0 ? 2u : 0u);
+        if (!found[quadrant] || offset.y<lowest[quadrant].y) {
+            found[quadrant]=true;
+            lowest[quadrant]=offset;
+        }
+    }
+    for (size_t i=0;i<lowest.size();++i) {
+        if (!found[i]) continue;
+        const V3 point=pos+lowest[i];
+        if (StaticFloor(point+V3{0,.042f,0},point-V3{0,.012f,0},ground))
+            lift=std::max(lift,ground.pos[1]+gap/ground.normal[1]-point.y);
+    }
+    return std::clamp(lift,0.f,.05f);
+}
+
 V3 SupportNormal(JPH::BodyID id, const Model &model) {
     auto &bodies = jolt_world::Bodies();
     JPH::RVec3 origin;
     JPH::Quat rotation;
     bodies.GetPositionAndRotation(id, origin, rotation);
-    std::array<V3, 4> lowest{};
-    std::array<bool, 4> found{};
-    for (V3 v : model.vertices) {
-        const V3 offset = V(rotation * J(v));
-        const unsigned quadrant = (offset.x >= 0 ? 1u : 0u) + (offset.z >= 0 ? 2u : 0u);
-        if (!found[quadrant] || offset.y < lowest[quadrant].y) {
-            lowest[quadrant] = offset;
-            found[quadrant] = true;
-        }
-    }
-    JPH::IgnoreSingleBodyFilter self(id);
-    V3 support{};
-    for (unsigned i = 0; i < found.size(); ++i) {
-        if (!found[i]) continue;
-        const JPH::RRayCast ray{origin + J(lowest[i] + V3{0,.035f,0}), {0,-.08f,0}};
-        JPH::RayCastResult hit;
-        V3 normal{};
-        if (jolt_world::System()->GetNarrowPhaseQueryNoLock().CastRay(ray, hit, {}, {}, self))
-            normal = V(bodies.GetTransformedShape(hit.mBodyID).GetWorldSpaceSurfaceNormal(
-                hit.mSubShapeID2, ray.GetPointOnRay(hit.mFraction)));
-        if (normal.y <= .5f) {
-            const V3 from = jolt_world::ToWorld(V(ray.mOrigin)), to = from + V(ray.mDirection);
-            MmlHit native{};
-            if (mod::H->world_ray(mod::M, &from.x, &to.x, MML_WORLD_STATIC, nullptr, &native) &&
-                (native.flags >> 24) != 31 && (native.flags >> 24) != 44)
-                normal = {native.normal[0], native.normal[1], native.normal[2]};
-        }
-        if (normal.y > .5f) support += normal;
-    }
-    return Norm(support, {});
+    const V3 from = jolt_world::ToWorld(V(origin));
+    const V3 down{0, -Support(model, rotation, {0, 1, 0}) - .035f, 0};
+    MmlHit native{};
+    if (StaticFloor(from, from + down, native))
+        return {native.normal[0], native.normal[1], native.normal[2]};
+
+    const JPH::RRayCast ray{origin, J(down)};
+    JPH::RayCastResult hit;
+    const JPH::IgnoreSingleBodyFilter self(id);
+    if (!jolt_world::System()->GetNarrowPhaseQueryNoLock().CastRay(ray, hit, {}, {}, self) ||
+        hit.mFraction <= .001f) return {};
+    return V(bodies.GetTransformedShape(hit.mBodyID).GetWorldSpaceSurfaceNormal(
+        hit.mSubShapeID2, ray.GetPointOnRay(hit.mFraction)));
 }
 }
 
-JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float radius, float padding) {
-    if (padding <= 0.f) return Hull(vertices, radius);
-    static constexpr V3 directions[] = {
-        {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1},
-        {1,1,1},{1,1,-1},{1,-1,1},{1,-1,-1},{-1,1,1},{-1,1,-1},{-1,-1,1},{-1,-1,-1},
-    };
-    std::vector<V3> contact;
-    contact.reserve(vertices.size() * std::size(directions));
-    for (V3 direction : directions) {
-        const V3 offset = Norm(direction) * padding;
-        for (V3 vertex : vertices) contact.push_back(vertex + offset);
-    }
-    return Hull(contact, radius);
-}
-
-ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact rigidContact) {
+ModelPtr Cook(const Surface &surface, float thickness, RigidContact rigidContact) {
     if (surface.indices.size() % 3 || surface.indices.size() / 3 > kMaxFaces ||
         !std::isfinite(thickness) || thickness <= 0) return {};
     auto model = std::make_shared<Model>();
-    model->kind = kind;
+    model->supportVertices = surface.vertices;
     JPH::TriangleList triangles;
     std::vector<Face> faces;
     for (size_t i = 0; i < surface.indices.size(); i += 3) {
@@ -398,18 +476,18 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact r
         const V3 normal = Cross(b - a, c - a);
         const float area2 = Len(normal);
         if (!Finite(a) || !Finite(b) || !Finite(c) || area2 < 1e-8f || !std::isfinite(area2)) continue;
-        if (kind == Kind::Rigid) faces.push_back({a, b, c});
+        faces.push_back({a, b, c});
         triangles.emplace_back(J(a), J(b), J(c));
         model->vertices.insert(model->vertices.end(), {a, b, c});
     }
     if (triangles.empty()) return {};
     model->faces = static_cast<unsigned>(triangles.size());
-    if (kind == Kind::Skeletal) {
-        model->collider = SkeletalContact(model->vertices, thickness * .5f);
+    if (rigidContact == RigidContact::Convex) {
+        model->collider = Hull(surface.vertices, thickness);
     } else {
         JPH::StaticCompoundShapeSettings parts;
         if (!CookRigidParts(faces, thickness, rigidContact, parts)) return {};
-        auto compound = parts.Create();
+        const auto compound = parts.Create();
         if (compound.IsValid()) model->collider = compound.Get();
     }
     auto mesh = JPH::MeshShapeSettings(triangles).Create();
@@ -418,61 +496,18 @@ ModelPtr Cook(const Surface &surface, Kind kind, float thickness, RigidContact r
     return model;
 }
 
-JPH::RefConst<JPH::Shape> CookMesh(std::span<const V3> points, bool twoSided) {
-    JPH::TriangleList triangles;
-    triangles.reserve(points.size() / 3 * (twoSided ? 2 : 1));
-    for (size_t i = 0; i + 2 < points.size(); i += 3) {
-        const auto a = J(points[i]), b = J(points[i+1]), c = J(points[i+2]);
-        const auto primitive = static_cast<unsigned>(i / 3);
-        triangles.emplace_back(a,b,c,0,primitive);
-        if (twoSided) triangles.emplace_back(a,c,b,0,primitive);
-    }
-    if (triangles.empty()) return {};
-    JPH::MeshShapeSettings settings(triangles);
-    settings.mPerTriangleUserData = twoSided;
-    const auto mesh = settings.Create();
-    return mesh.IsValid() ? mesh.Get() : JPH::RefConst<JPH::Shape>{};
-}
-
-JPH::RefConst<JPH::Shape> AnatomicalContact(const JPH::Shape &surface, const JPH::Shape &anatomy) {
-    const auto offset = anatomy.GetCenterOfMass() - surface.GetCenterOfMass();
-    if (offset.IsNearZero()) return &surface;
-    return new JPH::OffsetCenterOfMassShape(&surface, offset);
-}
-
 ModelPtr Scale(ModelPtr model, float scale) {
     if (!model || !std::isfinite(scale) || scale <= 0.f) return {};
-    if (std::abs(scale - 1.f) < .001f) return model;
+    if (scale == 1.f) return model;
     auto scaled = std::make_shared<Model>(*model);
     const auto dimensions = JPH::Vec3::sReplicate(scale);
-    scaled->collider = new JPH::ScaledShape(model->collider, dimensions);
+    const auto collider = model->collider->ScaleShape(dimensions);
+    if (!collider.IsValid()) return {};
+    scaled->collider = collider.Get();
     scaled->triangles = new JPH::ScaledShape(model->triangles, dimensions);
+    scaled->supportScale *= scale;
     for (auto &point : scaled->vertices) point = point * scale;
     return scaled;
-}
-
-float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth) {
-    std::array<V3, 4> footprint{};
-    std::array<bool, 4> found{};
-    for (V3 vertex : model.vertices) {
-        const V3 offset = V(rotation * J(vertex));
-        const unsigned side = (offset.x >= 0 ? 1u : 0u) + (offset.z >= 0 ? 2u : 0u);
-        if (!found[side] || offset.y < footprint[side].y) {
-            found[side] = true;
-            footprint[side] = offset;
-        }
-    }
-    float lift = 0.f;
-    for (unsigned i = 0; i < found.size(); ++i) {
-        if (!found[i]) continue;
-        const V3 point = position + footprint[i];
-        const V3 from = point + V3{0,maxDepth,0}, to = point - V3{0,.004f,0};
-        MmlHit hit{};
-        if (mod::H->world_ray(mod::M, &from.x, &to.x, MML_WORLD_STATIC, nullptr, &hit) &&
-            hit.normal[1] > .5f && (hit.flags >> 24) != 31 && (hit.flags >> 24) != 44)
-            lift = std::max(lift, hit.pos[1] + .003f - point.y);
-    }
-    return lift;
 }
 
 namespace {
@@ -559,18 +594,16 @@ ModelPtr RigidFrame(void *frame, bool casing) {
             surface.indices.push_back(base + piece.index[i]);
         }
     }
-    return casing ? CookCasing(surface) : Cook(surface, Kind::Rigid);
+    return casing ? CookCasing(surface) : Cook(surface);
 }
 
-std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> binding,
-                                   std::span<const PartRest> parts, std::vector<SkinSurface> *skin) {
-    char file[512];
-    if (!mod::H->model_file(mod::M, frame, file, sizeof file)) return {};
+// Keep the drawn triangles separate from the solver's anatomical shapes.
+std::vector<SkinSurface> ReadSkin(const char *file, std::span<const BonePart> binding) {
+    std::vector<SkinSurface> skin;
     std::vector<MmlModelNode> nodes;
     std::vector<SkeletonTransform> rest;
     std::string why;
     if (!ReadSkeleton(file, nodes, rest, &why)) return {};
-    std::vector<Surface> surfaces(parts.size());
     std::vector<int> nodePart(nodes.size(), -1);
     std::vector<int> hitPart(nodes.size(), -1);
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -592,16 +625,12 @@ std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> bindi
         MmlSkinMesh mesh{};
         if (!mod::H->skin_get(mod::M, file, node.name, 0, &mesh)) continue;
         SkinSurface painted;
-        if (skin) {
-            painted.name = node.name;
-            painted.bones.resize(mesh.skin.bones);
-            painted.vertices.resize(mesh.skin.vertices);
-            painted.triangles.reserve(mesh.triangles);
-        }
-        struct Bone { M3 basis; V3 origin; int part, hit; };
-        std::vector<Bone> bones(mesh.skin.bones,
-            {rest[meshIndex].basis, rest[meshIndex].pos, nodePart[meshIndex], hitPart[meshIndex]});
-        for (size_t i = 0; i < bones.size(); ++i) {
+        painted.name = node.name;
+        painted.bones.resize(mesh.skin.bones);
+        painted.vertices.resize(mesh.skin.vertices);
+        painted.triangles.reserve(mesh.triangles);
+        std::vector<int> labels(mesh.skin.bones, hitPart[meshIndex]);
+        for (size_t i = 0; i < labels.size(); ++i) {
             const auto &bone = mesh.skin.bone[i];
             if (!bone.joint || !*bone.joint) continue;
             const auto found = std::ranges::find_if(nodes, [&](const MmlModelNode &n) {
@@ -609,68 +638,37 @@ std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> bindi
             });
             if (found == nodes.end()) continue;
             const size_t j = found - nodes.begin();
-            const auto &joint = rest[j];
-            const auto bind = M3::Raw(bone.bind);
-            const V3 offset{bone.bind[12], bone.bind[13], bone.bind[14]};
-            bones[i] = {bind * joint.basis, joint.pos + joint.basis.Apply(offset), nodePart[j], hitPart[j]};
-            if (skin) painted.bones[i] = {bone.joint, bind, offset, nodePart[j] == SeparateSurface};
+            labels[i] = hitPart[j];
+            painted.bones[i] = {bone.joint, M3::Raw(bone.bind), {bone.bind[12], bone.bind[13], bone.bind[14]},
+                                nodePart[j] == SeparateSurface};
         }
-        std::vector<V3> points(mesh.skin.vertices);
-        std::vector<int> owners(mesh.skin.vertices, -1);
-        std::vector<int> hitOwners(skin ? mesh.skin.vertices : 0, -1);
+        std::vector<int> owners(mesh.skin.vertices, hitPart[meshIndex]);
         for (uint32_t i = 0; i < mesh.skin.vertices; ++i) {
-            const V3 local{mesh.pos[3*i], mesh.pos[3*i+1], mesh.pos[3*i+2]};
-            if (skin) painted.vertices[i].position = local;
-            points[i] = rest[meshIndex].pos + rest[meshIndex].basis.Apply(local);
-            owners[i] = nodePart[meshIndex];
-            if (skin) hitOwners[i] = hitPart[meshIndex];
-            V3 skinned{};
-            float total = 0.f, best = 0.f;
+            auto &vertex = painted.vertices[i];
+            vertex.position = {mesh.pos[3*i], mesh.pos[3*i+1], mesh.pos[3*i+2]};
+            float best = 0.f;
             for (unsigned j = 0; j < std::min<unsigned>(mesh.skin.count[i], MML_SKIN_INFLUENCES); ++j) {
                 const auto k = i * MML_SKIN_INFLUENCES + j;
-                if (mesh.skin.index[k] >= bones.size()) continue;
-                const auto &bone = bones[mesh.skin.index[k]];
+                const auto joint = mesh.skin.index[k];
+                if (joint >= labels.size()) continue;
                 const float weight = mesh.skin.weight[k];
-                skinned += (bone.origin + bone.basis.Apply(local)) * weight;
-                total += weight;
-                if (bone.part != -1 && weight > best) {
-                    owners[i] = bone.part;
-                    if (skin) hitOwners[i] = bone.hit;
+                if (labels[joint] >= 0 && weight > best) {
+                    owners[i] = labels[joint];
                     best = weight;
                 }
-                if (skin) {
-                    auto &vertex = painted.vertices[i];
-                    vertex.joints[vertex.count] = mesh.skin.index[k];
-                    vertex.weights[vertex.count++] = weight;
-                }
+                vertex.joints[vertex.count] = joint;
+                vertex.weights[vertex.count++] = weight;
             }
-            if (total > .001f) points[i] = skinned * (1.f / total);
         }
         for (int i = 0; i < mesh.triangles * 3; i += 3) {
             const auto a = mesh.index[i], b = mesh.index[i+1], c = mesh.index[i+2];
-            if (std::max({a,b,c}) >= points.size()) continue;
+            if (std::max({a,b,c}) >= owners.size()) continue;
             const int part = owners[b] == owners[c] ? owners[b] : owners[a] >= 0 ? owners[a] : owners[b];
-            if (skin) {
-                const int label = hitOwners[b] == hitOwners[c] ? hitOwners[b] : hitOwners[a];
-                const int target = label >= 0 ? label : part;
-                if (target >= 0) painted.triangles.push_back({a, b, c, target});
-            }
-            if (owners[a] == SeparateSurface || owners[b] == SeparateSurface || owners[c] == SeparateSurface) continue;
-            if (part < 0 || static_cast<size_t>(part) >= parts.size()) continue;
-            auto &surface = surfaces[part];
-            const auto &restPart = parts[part];
-            const auto inverse = restPart.basis.T();
-            for (auto vertex : {a,b,c}) {
-                surface.indices.push_back(static_cast<uint32_t>(surface.vertices.size()));
-                surface.vertices.push_back(inverse.Apply(points[vertex] - restPart.origin));
-            }
+            if (part >= 0) painted.triangles.push_back({a, b, c, part});
         }
-        if (skin && !painted.triangles.empty()) skin->push_back(std::move(painted));
+        if (!painted.triangles.empty()) skin.push_back(std::move(painted));
     }
-    std::vector<ModelPtr> models;
-    models.reserve(parts.size());
-    for (const auto &surface : surfaces) models.push_back(Cook(surface, Kind::Skeletal));
-    return models;
+    return skin;
 }
 
 bool CaptureSkin(void *frame, std::span<const SkinSurface> skin, std::vector<SkinPose> &poses) {
@@ -752,22 +750,18 @@ int TraceSkin(std::span<const SkinSurface> skin, std::span<const SkinPose> poses
     return part;
 }
 
-void Register(JPH::BodyID body, ModelPtr model, const Response &response) {
-    if (model) g_bodies.insert_or_assign(body.GetIndexAndSequenceNumber(),
-        Body{std::move(model), response, std::chrono::steady_clock::now()});
-}
-void Remove(JPH::BodyID body) { g_bodies.erase(body.GetIndexAndSequenceNumber()); }
-
 JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body) {
-    if (!model || model->kind != Kind::Rigid || !jolt_world::Running()) return {};
+    if (!model || !jolt_world::Running()) return {};
     JPH::BodyCreationSettings settings(model->collider, J(jolt_world::ToJolt(body.position)), body.rotation,
                                        JPH::EMotionType::Dynamic, body.layer);
     settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
     // Keep support points on the individual convex components and ignore
     // the internal edges between adjacent triangles of the street.
-    settings.mUseManifoldReduction = false;
-    settings.mEnhancedInternalEdgeRemoval = true;
-    settings.mNumPositionStepsOverride = 8;
+    if (body.preciseSupport) {
+        settings.mUseManifoldReduction = false;
+        settings.mEnhancedInternalEdgeRemoval = true;
+        settings.mNumPositionStepsOverride = 8;
+    }
     settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
     settings.mMassPropertiesOverride.mMass = body.mass;
     settings.mAngularVelocity = J(body.spin);
@@ -778,36 +772,79 @@ JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body) {
     settings.mAngularDamping = body.angularDamping;
     const auto id = jolt_world::Bodies().CreateAndAddBody(settings, JPH::EActivation::Activate);
     if (!id.IsInvalid()) {
-        Register(id, std::move(model), body.response);
-        g_bodies.at(id.GetIndexAndSequenceNumber()).impactFrame = body.impactFrame;
+        Body entry{std::move(model), body.response, std::chrono::steady_clock::now(), 0, body.position, body.position};
+        entry.impactFrame = body.impactFrame;
+        g_bodies.insert_or_assign(id.GetIndexAndSequenceNumber(), std::move(entry));
     }
     return id;
 }
 
 void DestroyRigid(JPH::BodyID body) {
     if (body.IsInvalid()) return;
-    Remove(body);
+    g_bodies.erase(body.GetIndexAndSequenceNumber());
     if (!jolt_world::Running()) return;
     auto &b = jolt_world::Bodies();
     b.RemoveBody(body);
     b.DestroyBody(body);
 }
 
-bool TracePart(JPH::BodyID body, V3 start, V3 delta, float *fraction) {
-    const auto it = g_bodies.find(body.GetIndexAndSequenceNumber());
-    return it != g_bodies.end() && RayBody(body, *it->second.model, start, delta, fraction);
+void ApplyAirDrag(float dt) {
+    if (!jolt_world::Running() || !(dt > 0.f)) return;
+    auto &bodies = jolt_world::Bodies();
+    for (const auto &[key, body] : g_bodies) {
+        const JPH::BodyID id(key);
+        const float drag = body.response.quadraticDrag;
+        if (!(drag > 0.f) || !bodies.IsActive(id) || bodies.GetMotionType(id) != JPH::EMotionType::Dynamic) continue;
+        const auto velocity = bodies.GetLinearVelocity(id);
+        const V3 p = jolt_world::ToWorld(V(bodies.GetPosition(id)));
+        jolt_world::AddFocus(p - V3{3, 3, 3}, p + V3{3, 2, 3});
+        bodies.SetLinearVelocity(id, velocity / (1.f + drag * velocity.Length() * dt));
+    }
 }
 
-bool HasSurface(JPH::BodyID body) { return g_bodies.contains(body.GetIndexAndSequenceNumber()); }
+V3 DrawPosition(JPH::BodyID id, V3 position, JPH::QuatArg rotation) {
+    const auto it = g_bodies.find(id.GetIndexAndSequenceNumber());
+    if (it == g_bodies.end() || !it->second.response.nativeGroundSupport) return position;
+    Body &body = it->second;
+    const auto &model = *body.model;
+    if (position.y < body.previous.y) {
+        const float reach = Support(model, rotation, {0, 1, 0});
+        const V3 from = body.previous + V3{0, .025f, 0};
+        const V3 to = position - V3{0, reach, 0};
+        MmlHit ground{};
+        if (StaticFloor(from, to, ground)) {
+            const V3 n{ground.normal[0], ground.normal[1], ground.normal[2]};
+            const V3 surface{ground.pos[0], ground.pos[1], ground.pos[2]};
+            const float penetration = Support(model, rotation, n) - Dot(position - surface, n);
+            if (penetration > .008f) {
+                position += n * penetration;
+                auto &bodies = jolt_world::Bodies();
+                auto velocity = bodies.GetLinearVelocity(id);
+                const auto normal = J(n);
+                velocity -= normal * std::min(0.f, velocity.Dot(normal));
+                bodies.SetPosition(id, J(jolt_world::ToJolt(position)), JPH::EActivation::DontActivate);
+                bodies.SetLinearVelocity(id, velocity);
+                if (!body.reportedGround && body.response.diagnostic) {
+                    body.reportedGround = true;
+                    mod::Log("%s native ground support at %.3f %.3f %.3f, correction %.3f m",
+                             body.response.diagnostic, surface.x, surface.y, surface.z, penetration);
+                }
+            }
+        }
+    }
+    body.previous = position;
+    body.drawn = position + V3{0, DrawClearance(model, position, rotation), 0};
+    return body.drawn;
+}
 
 bool Trace(V3 start, V3 direction, float distance, Hit *hit) {
     if (!jolt_world::Running() || distance <= 0) return false;
     g_lastRay = {g_lastRay.count + 1, start, direction, distance, false};
     float fraction = 1.f;
     for (const auto &[value, body] : g_bodies) {
-        if (body.model->kind != Kind::Rigid || !(body.response.reactions & Projectiles)) continue;
+        if (!(body.response.reactions & Projectiles)) continue;
         const JPH::BodyID id(value);
-        if (RayBody(id, *body.model, start, direction * distance, &fraction)) {
+        if (RayBody(id, body, start, direction * distance, &fraction)) {
             hit->body = id;
             hit->distance = distance * fraction;
         }
@@ -871,7 +908,7 @@ unsigned Blast(V3 centre, float reach, float speed, float lift) {
     auto &b = jolt_world::Bodies();
     unsigned count = 0;
     for (const auto &[key, body] : g_bodies) {
-        if (body.model->kind != Kind::Rigid || !(body.response.reactions & Blasts)) continue;
+        if (!(body.response.reactions & Blasts)) continue;
         const JPH::BodyID id(key);
         if (b.GetMotionType(id) != JPH::EMotionType::Dynamic) continue;
         const V3 d = jolt_world::ToWorld(V(b.GetCenterOfMassPosition(id))) - centre;
@@ -1003,6 +1040,7 @@ bool InstallProps() {
     return MML_HAS(mod::H, prop_physics_pose) && mod::H->prop_physics_provider(mod::M, PropRequest, nullptr);
 }
 void ResetProps(bool reinstall) {
+    g_lastSolidFailure = "null";
     if (MML_HAS(mod::H, prop_physics_provider)) mod::H->prop_physics_provider(mod::M, nullptr, nullptr);
     for (auto &[_, prop] : g_props) RemoveProp(prop);
     g_props.clear();
@@ -1051,12 +1089,13 @@ void PrepareProps() {
         if (!jolt_world::StaticReady(pos - V3{2, 2, 2}, pos + V3{2, 2, 2})) continue;
         const Q q = QuatOf(M3::FromWorld(matrix.data()));
         const auto *v = prop.initial.velocity;
-        const float mass = std::max(prop.initial.mass, (prop.flags & MML_PROP_PHYSICS_DEBRIS) ? .001f : 1.f);
+        const float mass = std::max(prop.initial.mass, .001f);
         const bool cartridge = prop.model->casing.radius > 0.f;
+        const bool magazine = (prop.flags & MML_PROP_PHYSICS_DEBRIS) != 0 && !cartridge;
         Response response;
-        if (cartridge) {
-            response.impulsePerDamage = mass * .11f;
-            response.maxImpulse = mass * 8.f;
+        if (cartridge || magazine) {
+            response.impulsePerDamage = mass * (cartridge ? .11f : .06f);
+            response.maxImpulse = mass * (cartridge ? 8.f : 6.f);
         } else if (!(prop.flags & MML_PROP_PHYSICS_DEBRIS)) {
             // C_PhThing::Hit applies half the bullet damage as impulse on both builds.
             response.impulsePerDamage = .5f;
@@ -1064,8 +1103,9 @@ void PrepareProps() {
         }
         prop.body = CreateRigid(prop.model, {.position=pos, .rotation=JPH::Quat(-q.x,-q.y,-q.z,q.w),
             .velocity={v[0],v[1],v[2]}, .spin=prop.spin,
-            .mass=mass, .friction=cartridge ? .60f : .65f,
-            .restitution=cartridge ? .10f : .08f,
+            .mass=mass, .friction=cartridge ? .60f : magazine ? .72f : .65f,
+            .restitution=cartridge ? .10f : magazine ? .07f : .08f,
+            .angularDamping=magazine ? .20f : .05f,
             .layer=jolt_world::kLooseItem, .response=response, .impactFrame=frame});
         if (prop.body.IsInvalid()) continue;
         if (!(prop.flags & MML_PROP_PHYSICS_DEBRIS))
@@ -1212,7 +1252,7 @@ void SyncProps() {
         JPH::Quat rotation;
         b.GetPositionAndRotation(prop.body, origin, rotation);
         TracePropGround(frame, prop, jolt_world::ToWorld(V(origin)), rotation, false);
-        const auto position = mod::ToApi(jolt_world::ToWorld(V(origin)));
+        const auto position = mod::ToApi(DrawPosition(prop.body, jolt_world::ToWorld(V(origin)), rotation));
         const float q[] = {rotation.GetW(),-rotation.GetX(),-rotation.GetY(),-rotation.GetZ()};
         mod::H->prop_physics_pose(mod::M, frame, &position, q);
         if (prop.nativeActor && MML_HAS(mod::H, prop_physics_motion)) {
@@ -1225,7 +1265,7 @@ void SyncProps() {
 }
 std::string DescribeRigid(JPH::BodyID id) {
     const auto body = g_bodies.find(id.GetIndexAndSequenceNumber());
-    if (body == g_bodies.end() || body->second.model->kind != Kind::Rigid) return {};
+    if (body == g_bodies.end()) return {};
     for (const auto &[frame, prop] : g_props) {
         if (prop.body != id) continue;
         return Fmt("frame=%p actor=%p faces=%u", frame, prop.nativeActor, prop.model->faces);
@@ -1270,8 +1310,8 @@ std::string State() {
     }
     const auto &ray = g_lastRay;
     return Fmt("{\"props\":[%s],\"rays\":%u,\"found\":%s,\"from\":[%.4f,%.4f,%.4f],"
-               "\"direction\":[%.4f,%.4f,%.4f],\"limit\":%.4f}", props.c_str(), ray.count,
+               "\"direction\":[%.4f,%.4f,%.4f],\"limit\":%.4f,\"last_solid_failure\":%s}", props.c_str(), ray.count,
                ray.found ? "true" : "false", ray.start.x, ray.start.y, ray.start.z,
-               ray.direction.x, ray.direction.y, ray.direction.z, ray.limit);
+               ray.direction.x, ray.direction.y, ray.direction.z, ray.limit, g_lastSolidFailure.c_str());
 }
 }

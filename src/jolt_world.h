@@ -27,9 +27,7 @@ using LogFn = void (*)(const char *fmt, ...);
 // it, for the people in it to slump against (seats, doors, the dashboard, the wheel).
 // kCarBody: a car the game drives, as a body of its real mass that meets dynamic bodies and living-body sensors.
 // kLiving is separate from other kinematics, so car/car and car/tram collisions remain native, without doubling.
-enum Layer : unsigned short {
-    kStatic, kKinematic, kDynamic, kOccupant, kCabin, kCarBody, kLiving, kLooseItem, kLayerCount
-};
+enum Layer : unsigned short { kStatic = 0, kKinematic = 1, kDynamic = 2, kOccupant = 3, kCabin = 4, kCarBody = 5, kLiving = 6, kLooseItem = 7, kLayerCount = 8 };
 
 bool Start(LogFn log, const V3 &near, std::string *err);   // idempotent
 void Stop();               // every body gone; before the core unloads
@@ -123,7 +121,7 @@ void SetCabinGoneListener(CabinGoneFn fn);
 // Told when a cabin jumped (the car teleported: a script, a respawn) from one pose to another (Jolt's space), after
 // its body was put there: whatever sits in it is to be carried the same way.
 using CabinJumpFn = void (*)(const void *car, const JPH::Vec3 &fromPos, const JPH::Quat &fromRot, const JPH::Vec3 &toPos,
-                             const JPH::Quat &toRot, bool keepMotion);
+                             const JPH::Quat &toRot);
 void SetCabinJumpListener(CabinJumpFn fn);
 
 // What the bodies did to each car in the last step. A car with a known mass (Mover::mass) is a dynamic body of that

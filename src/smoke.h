@@ -26,6 +26,7 @@ struct SceneryPiece {
 // that follows it every tick.
 struct Mover {
     enum Kind { CAPSULE, SPHERE, BOX, HULL };
+    enum PartFlags : uint8_t { Wheel = 1, MassVolume = 2, TwoSided = 4 };
     const void *key = nullptr;   // stable identity from tick to tick
     Kind kind = CAPSULE;
     V3 p0{}, p1{};               // CAPSULE: segment ends (world); SPHERE: p0 = centre
@@ -33,11 +34,10 @@ struct Mover {
     V3 c{}, ax[3]{};             // BOX, HULL: pose, centre and unit axes (rows: world = c + sum local_i * ax[i])
     V3 h{};                      // BOX: half extents
     const std::vector<V3> *hull = nullptr;   // HULL: points in the pose frame; alive and unchanged while the key uses it
-    // HULL: the same points split by model part: a compound of one convex hull per part (a single hull of a whole
-    // car fills the space under its bumpers)
+    // HULL: the same points split by model part, with wheel and surface cooking flags for road vehicles.
     const std::vector<std::vector<V3>> *hullParts = nullptr;
-    const std::vector<uint64_t> *hullRevisions = nullptr; // identity of each unchanged cooked hull
-    int hullExterior = -1;        // fixed exterior, with the original outward face winding
+    const std::vector<uint64_t> *hullRevisions = nullptr; // identity of each unchanged cooked part
+    const std::vector<uint8_t> *partFlags = nullptr;
     unsigned shapeVersion = 0;   // HULL: changes when the points change (the shape is cooked again)
     bool hullIsTriangles = false;   // HULL: `hull` is a triangle list (three points per triangle)
     const void *owner = nullptr;    // the human a body-part capsule belongs to

@@ -1,5 +1,5 @@
 // The cars (and trams) as the rigid-body world sees them: each a body made from its own model's meshes as the game
-// draws them (the loader's actor_meshes: one convex hull a model part), placed by its model frame. Game thread.
+// draws them (the loader's actor_meshes), placed by its model frame. Game thread.
 #pragma once
 #include <vector>
 #include <string>
@@ -19,7 +19,7 @@ void Clear();                 // the mission's world goes: every body read so fa
 void Forget(void *car);       // the car is destroyed
 // A car's pose (its model frame: origin and orthonormal axes). False when it has no model (or reading it faulted).
 bool Pose(void *car, V3 *origin, V3 axes[3]);
-// Its model's triangles (three points each, in the axes Pose gives) and its parts (the points of one hull each).
+// Its model's triangles (three points each, in the axes Pose gives) and the triangles of its separate parts.
 bool ModelTriangles(void *car, const std::vector<V3> **tris);
 // Find the closest native seat under a pelvis, with an unobstructed approach from above.
 // The support height is returned in the car's local coordinates.

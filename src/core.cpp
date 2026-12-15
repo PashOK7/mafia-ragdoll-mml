@@ -520,11 +520,9 @@ void TracePedestrians(TrajectoryStage stage) {
 // the frames LS3D frees (frame_watch): forgotten at the next tick or frame, before anything of ours reads them
 std::unordered_set<void *> g_freed;
 std::unordered_set<void *> g_watched;
-std::unordered_set<void *> g_preparedModels;
 void FrameGone(void *frame, void *) {
     g_freed.insert(frame);
     g_watched.erase(frame);
-    g_preparedModels.erase(frame);
     for (auto &entry : g_handovers) {
         if (entry.model == frame || entry.pelvisFrame == frame) entry.traceEnded = true;
     }
@@ -538,8 +536,9 @@ void WatchRagdoll(const Ragdoll *rd) {
 }
 
 void Unshape(void *actor) { H->bullet_shape(M, actor, nullptr, 0); }
-void ReleaseCorpseCollision(void *actor) {
-    if (MML_HAS(H, human_corpse_collision)) H->human_corpse_collision(M, actor, 0);
+void ReleaseCorpseCollision(const Ragdoll &body) {
+    if (!body.pedestrian && !body.sceneCorpse && MML_HAS(H, human_corpse_collision))
+        H->human_corpse_collision(M, body.actor, 0);
 }
 void StopHandoverPose(void *actor) {
     if (g_pull.body && g_pull.body->actor == actor) EndPullTrace("body removed");
@@ -551,9 +550,9 @@ void Drop(void *actor) {
         if (g_ragdolls[i]->actor == actor) {
             StopHandoverPose(actor);
             if (g_ragdolls[i]->sceneCorpse) scene_corpses::Release(*g_ragdolls[i], true);
+            ReleaseCorpseCollision(*g_ragdolls[i]);
             g_ragdolls.erase(g_ragdolls.begin() + i);
             Unshape(actor);
-            ReleaseCorpseCollision(actor);
             LOG("ragdoll dropped %p", actor);
             return;
         }
@@ -562,7 +561,7 @@ void EraseAt(size_t i, bool framesValid = true) {
     StopHandoverPose(g_ragdolls[i]->actor);
     if (g_ragdolls[i]->sceneCorpse) scene_corpses::Release(*g_ragdolls[i], framesValid);
     Unshape(g_ragdolls[i]->actor);
-    ReleaseCorpseCollision(g_ragdolls[i]->actor);
+    ReleaseCorpseCollision(*g_ragdolls[i]);
     g_ragdolls.erase(g_ragdolls.begin() + i);
 }
 
@@ -891,7 +890,7 @@ void GiveShapes() {
         const bool dead = IsDead(r->actor);
         const bool modelSurface = dead && jolt_ragdoll::HasModelSurface(r.get());
         if (!r->pedestrian && MML_HAS(H, human_corpse_collision)) {
-            const bool groundBody = g_cfg.enabled && modelSurface && !r->carExtraction && !SeatCarOf(r->actor);
+            const bool groundBody = g_cfg.enabled && dead && jolt_ragdoll::Has(r.get()) && !r->carExtraction && !SeatCarOf(r->actor);
             H->human_corpse_collision(M, r->actor, groundBody ? 1 : 0);
         }
         if (!g_cfg.enabled || !g_cfg.bullets || !dead) {
@@ -2135,7 +2134,7 @@ void JoltStep(const std::vector<Ragdoll *> &jolt, float dt) {
         const auto seat = FindOpenSeat(*body, movers, false);
         if (seat.car) jolt_ragdoll::ApproachCabin(body.get(), seat.car);
     }
-    headwear::ApplyAirDrag(dt);
+    model_physics::ApplyAirDrag(dt);
     if (pl) dropped_items::Prepare(pp, dt);
     model_physics::PrepareProps();
     jolt_ragdoll::Step(jolt, dt, movers, pl ? &pp : nullptr);
@@ -2221,7 +2220,6 @@ bool AtRest(Ragdoll *r, float overwritten) {
     return false;
 }
 
-ULONGLONG g_nextModelPreparation = 0;
 bool AdoptSceneCorpse(void *actor, const MmlActorState &native, const Ragdoll::PoseSnap &pose) {
     if (Find(actor)) return false;
     auto body = std::make_unique<Ragdoll>();
@@ -2247,8 +2245,6 @@ void TrackPoses(float dt) {
     V3 pp = WorldPosition(pl);
     if (jolt_world::Running()) scene_corpses::Scan(pp, g_cfg.trackRadius, AdoptSceneCorpse);
     const auto now = GetTickCount64();
-    void *prepare = nullptr;
-    float prepareDistance = 35.f * 35.f;
     std::vector<void *> actors;
     for (void *h : g_humanList) actors.push_back(h);
     for (const MmlPedestrian &p : g_pedList) if (p.model && p.spawned) actors.push_back(p.element);
@@ -2316,18 +2312,6 @@ void TrackPoses(float dt) {
         ph.count = std::min(ph.count + 1, 2);
         ph.seen = g_tick;
         Watch(model);
-        const float distance = Dot(d, d);
-        if (now >= g_nextModelPreparation && distance < prepareDistance && !g_preparedModels.contains(model)) {
-            prepare = model;
-            prepareDistance = distance;
-        }
-    }
-    // Prepare at most one nearby rig in this pass. Hits still use the same
-    // synchronous cache-miss path if a character enters combat immediately.
-    if (prepare && jolt_world::Running()) {
-        g_nextModelPreparation = now + 100;
-        g_preparedModels.insert(prepare);
-        jolt_ragdoll::PrepareModel(prepare);
     }
     for (auto it = g_poses.begin(); it != g_poses.end();) it = g_tick - it->second.seen > 2 ? g_poses.erase(it) : std::next(it);
 }
@@ -2560,7 +2544,7 @@ void TickBody(float dt) {
         }
     }
     if (joltOk) {
-        headwear::Sync(dt);
+        headwear::Sync();
         dropped_items::Sync();
         model_physics::SyncProps();
         SamplePull(dt);
@@ -3141,9 +3125,7 @@ void OnHit(const MmlEvent &ev) {
         }
     }
     if (!g_cfg.enabled) return;
-    // The impact observer has already captured traffic pedestrians for native
-    // car hits. Refresh only if this event introduces a new pedestrian.
-    if (ev.type == MML_EVENT_PEDESTRIAN_HIT && !IsPed(human)) ListPeople();
+    ListPeople();   // (a hit between ticks: the pedestrians as they are)
     bool hasPos = Len(pos) > 1e-3f;
     bool bullet = type == 0 && !car;
     const HitStrength &strength = bullet ? g_cfg.shot : kOtherHit;
@@ -3394,7 +3376,7 @@ void OnWorldReset(const char *reason) {
     if (!g_ragdolls.empty()) LOG("%s: dropping %u ragdolls", reason, (unsigned)g_ragdolls.size());
     for (auto &r : g_ragdolls) {
         Unshape(r->actor);
-        ReleaseCorpseCollision(r->actor);
+        ReleaseCorpseCollision(*r);
     }
     g_ragdolls.clear();
     jolt_ragdoll::Clear();
@@ -3412,8 +3394,6 @@ void OnWorldReset(const char *reason) {
     g_isHuman.clear();
     g_failed.clear();
     scene_corpses::Reset();
-    g_preparedModels.clear();
-    g_nextModelPreparation = 0;
     g_carTracks.clear();
     for (auto &entry : g_handovers) entry = {};
     g_handoverCount = 0;
@@ -3551,6 +3531,7 @@ void Stop() {
     for (auto &r : g_ragdolls) {
         if (r->sceneCorpse) scene_corpses::Release(*r, true);
         Unshape(r->actor);
+        ReleaseCorpseCollision(*r);
     }
     scene_corpses::Reset();
     g_ragdolls.clear();
@@ -3595,7 +3576,8 @@ std::string State() {
         for (int b = 0; b < Ragdoll::BodyCount(); b++) fastest = std::max(fastest, Len(r->BodyVel(b)));
         V3 ch = r->BodyPos(Ragdoll::B_CHEST), hd = r->BodyPos(Ragdoll::B_HEAD);
         list += Fmt("%s{\"actor\":\"0x%08X\",\"body_serial\":%u,\"pedestrian\":%s,\"scene_corpse\":%s,\"knockdown\":%s,\"puppet\":%s,\"sleeping\":%s,\"vehicle_impact\":%s,\"age\":%.2f,"
-                    "\"pelvis\":[%.3f,%.3f,%.3f],\"chest\":[%.3f,%.3f,%.3f],\"head\":[%.3f,%.3f,%.3f],\"fastest_part\":%.4f,\"quiet_s\":%.3f,\"grip_distance\":%.4f,\"model_geometry\":%s}",
+                    "\"pelvis\":[%.3f,%.3f,%.3f],\"chest\":[%.3f,%.3f,%.3f],\"head\":[%.3f,%.3f,%.3f],\"fastest_part\":%.4f,\"quiet_s\":%.3f,\"grip_distance\":%.4f,"
+                    "\"contact_geometry\":\"anatomical\",\"model_geometry\":%s}",
                     list.empty() ? "" : ",", (unsigned)(uintptr_t)r->actor, r->serial, r->pedestrian ? "true" : "false",
                     r->sceneCorpse ? "true" : "false",
                     r->knockdown ? "true" : "false",

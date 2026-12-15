@@ -5,9 +5,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "headwear.h"
+#include "model_physics.h"
 #include "hat_model.h"
 #include "mod.h"
-#include "model_physics.h"
 #include "ragdoll.h"
 #include "jolt_world.h"
 #include "jolt_ragdoll.h"
@@ -16,7 +16,6 @@
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
-#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -55,10 +54,8 @@ struct MountedHat {
     V3 restLocal, previousPosition;
     JPH::Quat previousRotation;
     float scale, visibleLift=0;
-    float floorLift=0;
     float maxSlideStep=0;
     unsigned slideFrames=0;
-    unsigned poseRevision=0;
     bool seen=true;
     model_physics::ModelPtr collision;
 };
@@ -74,7 +71,6 @@ struct FallenHat {
     unsigned releaseContacts=0;
     V3 flightStart{}, flightAxis{};
     unsigned flightSamples=0;
-    float flightTime=0.f;
     unsigned flightContacts=0;
     std::vector<void *> visuals;
 };
@@ -118,21 +114,20 @@ bool ShapeClear(const JPH::Shape *shape,JPH::QuatArg rotation,V3 position,
     const auto transform=JPH::RMat44::sRotationTranslation(rotation,J(jolt_world::ToJolt(position)))
                              .PreTranslated(shape->GetCenterOfMass());
     JPH::CollideShapeSettings settings;
-    settings.mMaxSeparationDistance=0.f;
-    JPH::ClosestHitCollisionCollector<JPH::CollideShapeCollector> hits;
+    settings.mMaxSeparationDistance=.002f;
+    JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector> hits;
     jolt_world::System()->GetNarrowPhaseQueryNoLock().CollideShape(
         shape,JPH::Vec3::sOne(),transform,settings,JPH::RVec3::sZero(),hits,{},{},filter);
-    // The thin prisms extend by 2 mm. Surface contact and that skin may be
-    // resolved by the solver at handoff without blocking the mounted slide.
-    return !hits.HadHit() || hits.mHit.mPenetrationDepth<=.002f;
+    return !hits.HadHit();
 }
 
 model_physics::ModelPtr Cook(HatModel &model,float scale) {
-    if (model.collision) return model_physics::Scale(model.collision, scale);
-    model_physics::Surface surface;
-    surface.vertices = model.mesh.vertices;
-    surface.indices.assign(model.mesh.indices.begin(), model.mesh.indices.end());
-    model.collision = model_physics::Cook(surface, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
+    if (!model.collision) {
+        model_physics::Surface surface;
+        surface.vertices = model.mesh.vertices;
+        surface.indices.assign(model.mesh.indices.begin(), model.mesh.indices.end());
+        model.collision = model_physics::Cook(surface, .002f, model_physics::RigidContact::Convex);
+    }
     return model_physics::Scale(model.collision, scale);
 }
 
@@ -259,7 +254,7 @@ void Tick(std::span<const MmlPedestrian> pedestrians) {
     retired.clear();
 }
 
-void Sync(float dt) {
+void Sync() {
     if (fallen.empty() || !jolt_world::Running()) return;
     auto &bi=jolt_world::Bodies();
     for (auto &[_,hat]:fallen) {
@@ -271,16 +266,13 @@ void Sync(float dt) {
         JPH::Quat q;
         bi.GetPositionAndRotation(hat.body,p,q);
         V3 pos=jolt_world::ToWorld(F(p));
-        if (hat.flightSamples) {
-            // The first Sync publishes the release pose before the next step.
-            if (hat.flightSamples<32) hat.flightTime+=dt;
-            if (--hat.flightSamples%4==0) {
-                const V3 travelled=pos-hat.flightStart;
-                const float speed=Dot(F(bi.GetLinearVelocity(hat.body)),hat.flightAxis);
-                Log("headwear flight remaining %u forward %.3f m vertical %.3f m speed %.3f m/s time %.3f s",
-                    hat.flightSamples,Dot(travelled,hat.flightAxis),travelled.y,speed,hat.flightTime);
-            }
+        if (hat.flightSamples && --hat.flightSamples%4==0) {
+            const V3 travelled=pos-hat.flightStart;
+            const float speed=Dot(F(bi.GetLinearVelocity(hat.body)),hat.flightAxis);
+            Log("headwear flight remaining %u forward %.3f m vertical %.3f m speed %.3f m/s",
+                hat.flightSamples,Dot(travelled,hat.flightAxis),travelled.y,speed);
         }
+        pos=model_physics::DrawPosition(hat.body,pos,q);
         const Q rotation{q.GetW(),-q.GetX(),-q.GetY(),-q.GetZ()};
         H->prop_place(M,hat.prop,&pos.x,&rotation.w,0);
     }
@@ -296,12 +288,6 @@ bool Near(V3 point) {
     return false;
 }
 
-bool OwnsBody(uint32_t body) {
-    return std::any_of(fallen.begin(),fallen.end(),[body](const auto &entry){
-        return entry.second.body.GetIndexAndSequenceNumber()==body;
-    });
-}
-
 bool ReleasingFrom(uint32_t body,uint32_t wearerGroup) {
     if (wearerGroup==JPH::CollisionGroup::cInvalidGroup) return false;
     for (auto &[_,hat]:fallen) {
@@ -311,21 +297,6 @@ bool ReleasingFrom(uint32_t body,uint32_t wearerGroup) {
         }
     }
     return false;
-}
-
-void ApplyAirDrag(float dt) {
-    if (fallen.empty() || !jolt_world::Running() || !(dt>0)) return;
-    auto &bi=jolt_world::Bodies();
-    for (const auto &[_,hat]:fallen) {
-        if (!bi.IsActive(hat.body)) continue;
-        const auto velocity=bi.GetLinearVelocity(hat.body);
-        const V3 p=jolt_world::ToWorld(F(bi.GetPosition(hat.body)));
-        jolt_world::AddFocus(p-V3{3,3,3},p+V3{3,2,3});
-        // Integrate quadratic drag analytically so a fast hat sheds speed
-        // rapidly while a foot can still slide it along the ground.
-        constexpr float dragPerMetre=.32f;
-        bi.SetLinearVelocity(hat.body,velocity/(1.f+dragPerMetre*velocity.Length()*dt));
-    }
 }
 
 void BodyContact(uint32_t propBody) {
@@ -399,8 +370,7 @@ void FindMount(Ragdoll &body,V3 torso,float dt) {
         const V3 local{pose.pos.x, pose.pos.y, pose.pos.z};
         const float scale=Len(M3::Raw(world).r[0]);
         const auto orientation=JoltRotation(QuatOf(M3::FromWorld(world)));
-        auto &hat=mounted.emplace(frame,MountedHat{body.serial,neck,&model->first,&model->second,local,pos,orientation,scale}).first->second;
-        hat.poseRevision=body.poseRevision;
+        mounted.emplace(frame,MountedHat{body.serial,neck,&model->first,&model->second,local,pos,orientation,scale});
         body.headwearFrame=frame;
         auto &fit=body.hatFit;
         const V3 size=model->second.dimensions;
@@ -421,10 +391,13 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     if (!prop) return false;
     H->prop_disable_shadow_receivers(M, prop);
     auto &bi=jolt_world::Bodies();
-    auto id=model_physics::CreateRigid(mount.collision, {.position=position, .rotation=q, .velocity=velocity, .spin=spin,
+    const auto id=model_physics::CreateRigid(mount.collision, {.position=position, .rotation=q, .velocity=velocity, .spin=spin,
         .mass=hatMass, .friction=.78f, .restitution=.05f, .linearDamping=.55f, .angularDamping=1.5f,
-        .layer=jolt_world::kDynamic, .response={.004f,.24f,.09f,3.f,.052f,1.8f,"headwear",
-            model_physics::Projectiles | model_physics::Blasts | model_physics::SolidLivingContact}});
+        .preciseSupport=false, .layer=jolt_world::kDynamic,
+        .response={.impulsePerDamage=.004f, .maxImpulse=.24f, .supportReboundPerDamage=.09f, .maxSupportRebound=3.f,
+            .supportSlidePerDamage=.052f, .maxSupportSlide=1.8f, .diagnostic="headwear",
+            .reactions=model_physics::Projectiles | model_physics::SolidLivingContact,
+            .quadraticDrag=.32f, .nativeGroundSupport=true}});
     if (id.IsInvalid()) {
         H->prop_remove(M,prop);
         return false;
@@ -451,7 +424,7 @@ bool Release(Ragdoll &body,void *frame,const MountedHat &mount,V3 position,Q rot
     const float velocityGap=Len(F(bi.GetPointVelocity(id,J(jolt_world::ToJolt(position))))-velocity);
     const auto neckWorld=mod::WorldFrame(mount.neck);
     const V3 seated=Translation(neckWorld.data())+M3::Raw(neckWorld.data()).Apply(mount.restLocal);
-    const float actualLift=Len(position-seated-V3{0,mount.floorLift,0});
+    const float actualLift=Len(position-seated);
     if (IsMountJoint(frame)) {
         // Skinning normalizes the joint matrix's rotation and requires nonzero
         // scale. Park the collapsed faces inside the closed scalp.
@@ -479,7 +452,7 @@ void Advance(Ragdoll &body,float dt) {
     if (body.headwearChecked && !body.headwearFrame) return;
     const V3 torso=(body.BodyPos(Ragdoll::B_CHEST)+body.BodyPos(Ragdoll::B_PELVIS))*.5f;
     if (!body.headwearChecked) {
-        if (H->frame_refresh(M,body.model,0)) FindMount(body,torso,dt);
+        FindMount(body,torso,dt);
         return;
     }
     void *frame=body.headwearFrame;
@@ -491,12 +464,6 @@ void Advance(Ragdoll &body,float dt) {
     auto &hat=it->second;
     hat.seen=true;
     if (!(dt>0)) return;
-    if (hat.poseRevision!=body.poseRevision) {
-        // The current physics pose has been written to local transforms.
-        // Resolve its world matrices before the next render flush.
-        if (!H->frame_refresh(M,body.model,0)) return;
-        hat.poseRevision=body.poseRevision;
-    }
     V3 base,tip;
     float radius;
     body.BodyCapsule(Ragdoll::B_HEAD,&base,&tip,&radius);
@@ -510,7 +477,7 @@ void Advance(Ragdoll &body,float dt) {
     V3 position=Translation(world);
     const Q rotation=QuatOf(M3::FromWorld(world));
     const auto q=JoltRotation(rotation);
-    if (hat.visibleLift==0 && fit.lift==0 && hat.floorLift==0) {
+    if (hat.visibleLift==0 && fit.lift==0) {
         hat.previousPosition=position;
         hat.previousRotation=q;
         return;
@@ -520,29 +487,22 @@ void Advance(Ragdoll &body,float dt) {
         if (!hat.collision) return;
     }
     const uint32_t ownerGroup=jolt_ragdoll::CollisionGroupOf(&body);
-    WearerFilter others(ownerGroup,false);
-    const auto neckWorld=mod::WorldFrame(hat.neck);
-    if (!neckWorld) return;
-    const auto neckBasis=M3::Raw(neckWorld.data());
-    const V3 sliding=up*fit.lift;
-    const V3 seated=Translation(neckWorld.data())+neckBasis.Apply(hat.restLocal);
-    const float floor=model_physics::NativeFloorLift(*hat.collision,q,seated+sliding,.35f);
-    const float floorStep=std::min(2.5f*dt,.035f);
-    const float baseFloor=hat.floorLift;
-    const float nextFloor=std::clamp(floor,baseFloor-floorStep,baseFloor+floorStep);
-    const V3 offset=up*(fit.lift-hat.visibleLift)+V3{0,nextFloor-baseFloor,0};
+    const V3 offset=up*(fit.lift-hat.visibleLift);
     if (Len(offset)>.00001f) {
-        const V3 local=hat.restLocal+neckBasis.Inverse().Apply(sliding+V3{0,nextFloor,0});
-        const V3 goal=seated+sliding+V3{0,std::max(floor,nextFloor),0};
+        WearerFilter others(ownerGroup,false);
+        const auto neckWorld=mod::WorldFrame(hat.neck);
+        if (!neckWorld) return;
+        const auto neckBasis=M3::Raw(neckWorld.data());
+        const V3 local=hat.restLocal+neckBasis.Inverse().Apply(up*fit.lift);
+        const V3 target=Translation(neckWorld.data())+neckBasis.Apply(local);
         // Move the mounted mesh first. An obstacle clamps opening at the last
-        // accepted displacement. The released body uses this same surface and pose.
-        if (fit.lift>hat.visibleLift && !ShapeClear(hat.collision->collider,q,goal,others)) {
+        // accepted displacement. The hull and the visual will use this pose.
+        if (fit.lift>hat.visibleLift && !ShapeClear(hat.collision->collider,q,target,others)) {
             fit.lift=hat.visibleLift;
             fit.liftRate=0;
         } else if (H->bone_set(M,frame,nullptr,&local.x)) {
-            hat.poseRevision=++body.poseRevision;
+            ++body.poseRevision;
             hat.visibleLift=fit.lift;
-            hat.floorLift=nextFloor;
             if (!H->frame_world(M,frame,world)) return;
             const V3 updatedPosition=Translation(world);
             if (hat.visibleLift>0) {
@@ -555,17 +515,13 @@ void Advance(Ragdoll &body,float dt) {
             position=updatedPosition;
         }
     }
-    V3 velocity=(position-hat.previousPosition-V3{0,hat.floorLift-baseFloor,0})*(1.f/dt);
-    if (hat.floorLift>0) velocity.y=std::max(0.f,velocity.y);
+    const V3 velocity=(position-hat.previousPosition)*(1.f/dt);
     const auto rotationDelta=(q*hat.previousRotation.Conjugated()).Normalized();
     hat.previousPosition=position;
     hat.previousRotation=q;
     // A pose reset must not become a launch impulse.
-    if (dt>.15f || Len(velocity)>80.f || hat.slideFrames<2 || !fit.cleared(hat.visibleLift) ||
-        floor>hat.floorLift+.004f) return;
-    // The pair is suppressed until the released surface clears the wearer.
-    // Other geometry must already be clear at the handoff.
-    if (!ShapeClear(hat.collision->collider,q,position,others)) return;
+    if (dt>.15f || Len(velocity)>80.f || hat.slideFrames<2 || hat.visibleLift<fit.depth) return;
+    if (!ShapeClear(hat.collision->collider,q,position)) return;
     const V3 spin=F(rotationDelta.GetAngularVelocity(dt));
     if (Release(body,frame,hat,position,rotation,q,velocity,spin,up,ownerGroup)) {
         const auto joint=*hat.name+"_scalp";

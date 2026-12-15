@@ -138,6 +138,7 @@ inline Plane ChoosePlane(const std::vector<Facet> &faces, double epsilon) {
 struct Result {
     std::vector<Polygon> hulls;
     double volume = 0;
+    double partitionVolume = 0;
 };
 
 inline Result Decompose(const std::vector<std::array<Point, 3>> &triangles) {
@@ -179,7 +180,17 @@ inline Result Decompose(const std::vector<std::array<Point, 3>> &triangles) {
             Polygon vertices;
             for (const auto &poly : cell)
                 for (Point p : poly) AddUnique(vertices, p, epsilon);
-            if (vertices.size() >= 4) result.hulls.push_back(std::move(vertices));
+            if (vertices.size() < 4) continue;
+            // A convex leaf is a disjoint fan of pyramids from an interior point.
+            // Caps are shared by both halves, so their winding is arbitrary.
+            Point inside{};
+            for (Point p : vertices) inside = inside + p;
+            inside = inside * (1.0 / vertices.size());
+            for (const auto &poly : cell)
+                for (size_t i = 2; i < poly.size(); ++i)
+                    result.partitionVolume += std::abs(Dot(poly[0] - inside,
+                        Cross(poly[i-1] - inside, poly[i] - inside))) / 6.0;
+            result.hulls.push_back(std::move(vertices));
             continue;
         }
 

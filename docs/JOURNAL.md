@@ -1650,3 +1650,32 @@ recorded ragdoll contact and restored its native primitives on unload.
 The native `popel01` barrel uses 12 solid convex cells with its authored
 volume and moves clear on a Thunderbird impact.
 [Retail results](../../MafiaModLoader/docs/JOURNAL.md#2026-12-07--native-crates-and-solid-concave-props-in-jolt).
+
+## 2026-12-15 — Restore the installed physics baseline as 0.1.74
+
+The [comparison and geometry evidence](ACCEPTED_PHYSICS.md) cover the two
+0.1.73 variants and the selection from each. The reference DLL and the
+candidate each passed 54 checks per build for F8, car contacts, the hidden
+truck, walking over a body, the lying spine and model anatomy.
+
+The visible human model now supplies triangle queries separately from
+the anatomical contact solver. Retain the SDK grip service, adoption
+retry, prefixed skeletons, sleeping translation checks, scene-body
+ownership and diagnostics. Pair with the updated host for late unload.
+The old host left the native dead sphere missing after the mod unloaded.
+
+The final pair passed 41 checks per retail build in the two drop cases
+and another 89 per build for SDK clients, joint limits, F8, vehicle and
+pedestrian contact, mission props and booth fragments. Each build also
+passed the sleeping-body contact and unload test, the Enemy13C2 scene
+test and a Free Ride road impact. These are targeted checks.
+
+The paired road runs used the same Bolt-Thrower approach and one target.
+Wall time p95 in a single concurrent run went from 18.513 to 18.989 ms
+in 1.0 and from 18.652 to 19.006 ms in 1.2. These measurements do not
+establish a performance improvement or identical trajectories.
+
+SHA-256 of the live modules checked in the owner's game:
+
+- Host `35703a312afbac769a838f03da80cde465b9a5b7be04b0ce07d2468bec561f36`
+- Mod `fc57d31a6edbe66295b6124c246614a23353002e44758532006f022808955e22`

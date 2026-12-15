@@ -11,8 +11,7 @@
 #include <vector>
 
 namespace model_physics {
-enum class Kind { Rigid, Skeletal };
-enum class RigidContact { Solid, Shell };
+enum class RigidContact { Solid, Shell, Convex };
 
 struct Surface {
     std::vector<V3> vertices;
@@ -26,20 +25,17 @@ struct Model {
     JPH::RefConst<JPH::Shape> collider;
     JPH::RefConst<JPH::Shape> triangles;
     std::vector<V3> vertices;
+    std::vector<V3> supportVertices;
+    float supportScale = 1.f;
     unsigned faces = 0;
     CasingCylinder casing;
-    Kind kind = Kind::Rigid;
 };
 using ModelPtr = std::shared_ptr<const Model>;
 
 // Collision geometry and exact projectile surface in the body frame.
-ModelPtr Cook(const Surface &surface, Kind kind, float thickness = .004f,
+ModelPtr Cook(const Surface &surface, float thickness = .004f,
               RigidContact rigidContact = RigidContact::Solid);
-JPH::RefConst<JPH::Shape> CookMesh(std::span<const V3> triangles, bool twoSided);
-JPH::RefConst<JPH::Shape> SkeletalContact(std::span<const V3> vertices, float radius, float padding = 0.f);
-JPH::RefConst<JPH::Shape> AnatomicalContact(const JPH::Shape &surface, const JPH::Shape &anatomy);
 ModelPtr Scale(ModelPtr model, float scale);
-float NativeFloorLift(const Model &model, JPH::QuatArg rotation, V3 position, float maxDepth);
 ModelPtr RigidFrame(void *frame, bool casing = false);
 // The attachment has its own collider. An optional hit label allows the
 // projectile to reach it through the articulation while it is visibly mounted.
@@ -66,8 +62,7 @@ struct SkinPose {
     std::vector<PartRest> palette;
     std::vector<bool> hidden;
 };
-std::vector<ModelPtr> SkeletalFrame(void *frame, std::span<const BonePart> binding,
-                                   std::span<const PartRest> parts, std::vector<SkinSurface> *skin = nullptr);
+std::vector<SkinSurface> ReadSkin(const char *file, std::span<const BonePart> binding);
 bool CaptureSkin(void *frame, std::span<const SkinSurface> skin, std::vector<SkinPose> &pose);
 int TraceSkin(std::span<const SkinSurface> skin, std::span<const SkinPose> pose, V3 start, V3 delta, V3 *point);
 
@@ -83,6 +78,8 @@ struct Response {
     const char *diagnostic = nullptr;
     uint32_t reactions = Projectiles | Blasts;
     float contactGraceSeconds = 0.f;
+    float quadraticDrag = 0.f;
+    bool nativeGroundSupport = false;
 };
 enum class LivingContact { Bounded, Solid, Ignore };
 struct RigidBody {
@@ -92,6 +89,7 @@ struct RigidBody {
     float mass = 1.f;
     float friction = .65f, restitution = .08f;
     float linearDamping = .05f, angularDamping = .05f;
+    bool preciseSupport = true;
     unsigned short layer = 0;
     Response response;
     void *impactFrame = nullptr;
@@ -101,13 +99,11 @@ struct Hit {
     float distance = 0;
 };
 
-void Register(JPH::BodyID body, ModelPtr model, const Response &response = {});
-void Remove(JPH::BodyID body);
 JPH::BodyID CreateRigid(ModelPtr model, const RigidBody &body);
 void DestroyRigid(JPH::BodyID body);
+void ApplyAirDrag(float dt);
+V3 DrawPosition(JPH::BodyID body, V3 position, JPH::QuatArg rotation);
 bool Trace(V3 start, V3 direction, float distance, Hit *hit);
-bool TracePart(JPH::BodyID body, V3 start, V3 delta, float *fraction);
-bool HasSurface(JPH::BodyID body);
 bool Shot(JPH::BodyID body, V3 direction, V3 point, float damage);
 unsigned Shots(JPH::BodyID body);
 unsigned ImpactSounds(JPH::BodyID body);

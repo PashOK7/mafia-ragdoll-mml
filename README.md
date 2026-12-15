@@ -15,8 +15,8 @@ into the folder containing Game.exe. [Download the latest release](https://githu
 
 ## What it does
 
-- **Headwear.** An abrupt sideways acceleration tips a hat about its rim, and a sustained inversion
-  can also work the band over the crown. The fit uses the installed hat's dimensions. As it comes
+- **Headwear.** The mod tracks the motion of the crown and the fit of the band.
+  The fit uses the installed hat's dimensions. As it comes
   free, the band slides over the crown. The original hat moves with the band. Its loose body
   starts at that visible pose and inherits its measured velocity and rotation.
   Gunfire, vehicle impacts and ordinary falls all use this fit. The hat collides with the scene,
@@ -38,12 +38,12 @@ into the folder containing Game.exe. [Download the latest release](https://githu
   lets a controller hold and release the item or collect it into the player's inventory.
 - **Model collision.** Loose weapons, released hats, SDK props and native mission props use one rigid
   surface built from the model's triangles. The same projectile, blast and contact code serves the
-  enrolled objects. Humans and dogs use articulated surfaces built from the skin and its bone weights.
-  Projectile tests use the model triangles. The model-contact solver uses convex hulls per segment,
-  with an anatomical fallback for segments whose geometry is unavailable. `jolt.modelcontact=0`
-  selects anatomical contact for comparison when a new human body is created. Road vehicle contact
-  proxies also use the rigid surface while native wheel and driving behavior stay in the engine.
-  Rail vehicle proxies use the same service's two-sided mesh mode.
+  enrolled objects. Humans and dogs use articulated anatomical shapes. For dead humans, the
+  most recently drawn skin provides a separate triangle query for hits where the model exposes
+  skin data. Clothing does not change a limb's mass or contact shape. The old experimental
+  `jolt.modelcontact` switch has been removed. Road vehicles use individual model parts with
+  separate surface and mass data. Fast crossings can request extra collision steps.
+  Native driving stays in the game. Rail vehicles use two-sided collision surfaces.
 - **Explosions.** A grenade, a car blowing up or a mission's explosion throws every body within its reach away from
   it, each part by its own distance. Tommy can also ragdoll when the game gives him a heavy blast fall.
 - **Knock-downs.** The game signals a vehicle hit on a mission character or the player. The mod also checks traffic
@@ -140,7 +140,13 @@ drawn shoulder, elbow and wrist positions in world metres, left arm first, along
 Run `python tools/analyze_driver_pull.py <capture>` for the elbow path relative to each shoulder
 and the time of the fastest change in the IK correction. Older captures retain their original fields.
 
-## Diagnosing ground penetration
+## Diagnosing contacts
+
+Set `pedestrian_trace_to_disk` to `true` for the pedestrian contact and jump JSON captures.
+This option is independent of the ground recorder. `ragdoll.model_physics` exposes the most
+recent solid cooking failure in `last_solid_failure`, including mesh, partition and Jolt volumes.
+An entry with `body: false` and `reason: "uncookable_model"` in `ragdoll.dropped_items` remains
+under native control.
 
 Set `ground_contact_trace` to `true` in the ragdoll data config and reload the mod to enable recording.
 For active ground ragdolls, the recorder retains 16 recent steps for the head, chest and pelvis.
@@ -152,8 +158,9 @@ callbacks, native and Jolt surface queries, collider bounds and the current mode
 
 ## Building
 
-Use a MafiaModLoader SDK that declares the camera, car interaction and transport APIs. Ragdoll
-v0.1.71 uses public host services for camera and input, vehicle and railway interactions,
+Use the [MafiaModLoader host and SDK](https://github.com/PashOK7/MafiaModLoader/tree/f34bc81fef3e535825914f2e8190409f6ee11af3) validated with v0.1.74 or a compatible version.
+The host restores native collision when unloading over a sleeping corpse.
+The mod uses public host services for camera and input, vehicle and railway interactions,
 projectile tracing, actor motion, dogs, frame transforms and visibility.
 Pair the updated DLL with a loader that provides these services. Ragdoll v0.1.60
 supports legacy loaders.

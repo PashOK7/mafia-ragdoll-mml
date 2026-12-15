@@ -4,9 +4,9 @@
 #include "jolt_world.h"
 #include "headwear.h"
 #include "dropped_items.h"
+#include "jolt_ragdoll.h"
 #include "model_physics.h"
 #include "rigid_diagnostics.h"
-#include "jolt_ragdoll.h"
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
@@ -15,10 +15,12 @@
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseQuery.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
@@ -179,9 +181,17 @@ unsigned g_carContactsDropped;
 // velocity and rubber's friction (WheelContact), so a wheel climbs onto what it meets as a tyre climbs a kerb.
 std::unordered_map<uint32_t, uint64_t> g_wheelParts;
 std::unordered_map<const void *, uint32_t> g_wheelSupport; // supporting wheel contacts from the completed step
-int CarPartOfSub(const JPH::Body &car, const JPH::SubShapeID &sub) {
-    const JPH::Shape *shape = car.GetShape();
-    if (!shape || shape->GetSubType() != JPH::EShapeSubType::StaticCompound) return -1;
+
+const JPH::Shape *CarGeometry(const JPH::Shape *shape) {
+    if (shape->GetSubType() == JPH::EShapeSubType::OffsetCenterOfMass)
+        return static_cast<const JPH::OffsetCenterOfMassShape *>(shape)->GetInnerShape();
+    return shape;
+}
+
+int CarPartOfSub(const JPH::Shape *shape, const JPH::SubShapeID &sub) {
+    if (!shape) return -1;
+    shape = CarGeometry(shape);
+    if (shape->GetSubType() != JPH::EShapeSubType::StaticCompound) return -1;
     JPH::SubShapeID rest;
     return (int)static_cast<const JPH::StaticCompoundShape *>(shape)->GetSubShapeIndexFromID(sub, rest);
 }
@@ -305,8 +315,6 @@ public:
         return ValidateVehicleSweep(a, b, base, result);
     }
 private:
-    // Jolt can report different pairs concurrently. The callbacks share contact records
-    // that the game thread consumes after Update joins all of its jobs.
     std::mutex m_state;
 
     static void TraceRailway(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &m) {
@@ -348,7 +356,7 @@ private:
         const JPH::Body &car = carA ? a : b;
         auto wheels = g_wheelParts.find(car.GetID().GetIndexAndSequenceNumber());
         if (wheels == g_wheelParts.end()) return;
-        int part = CarPartOfSub(car, carA ? m.mSubShapeID1 : m.mSubShapeID2);
+        int part = CarPartOfSub(car.GetShape(), carA ? m.mSubShapeID1 : m.mSubShapeID2);
         if (part < 0 || part >= 64 || !(wheels->second >> part & 1)) return;
         JPH::Quat q = car.GetRotation();
         JPH::Vec3 up = q * JPH::Vec3::sAxisY(), fwd = q * JPH::Vec3::sAxisZ();
@@ -390,7 +398,7 @@ private:
         }
         if (g_carContacts.size() >= 64) { ++g_carContactsDropped; return; }
         JPH::RVec3 p = m.mRelativeContactPointsOn1.empty() ? m.mBaseOffset : m.GetWorldSpaceContactPointOn1(0);
-        int part = CarPartOfSub(car, carA ? m.mSubShapeID1 : m.mSubShapeID2);
+        int part = CarPartOfSub(car.GetShape(), sub);
         const JPH::RVec3 origin = car.GetPosition();
         const JPH::Quat rotation = car.GetRotation();
         g_carContacts.push_back(CarContactInfo{owner->second, part, V3{(float)p.GetX(), (float)p.GetY(), (float)p.GetZ()} + OriginNow(),
@@ -658,13 +666,18 @@ void NoteCarReaction(const void *car) {
 // A mover's triangles (`hull`, three points each), both windings: seen from inside too. A car's cabin for the people
 // in it, and the whole of a vehicle with no body of its own mass (Mover::hullAsMesh: a tram, hollow).
 JPH::RefConst<JPH::Shape> TwoSidedMesh(const smoke::Mover &m);
+JPH::RefConst<JPH::Shape> TriangleMesh(const std::vector<V3> &points, bool twoSided, bool triangleIds = false);
 
-using HullCache = std::unordered_map<uint64_t, JPH::RefConst<JPH::Shape>>;
+struct CarPartShapes {
+    JPH::RefConst<JPH::Shape> surface;
+    JPH::RefConst<JPH::Shape> volume;
+};
+using HullCache = std::unordered_map<uint64_t, CarPartShapes>;
 std::unordered_map<const void *, HullCache> g_cookedHulls;
 
 // `wheels`: which of the compound's sub-shapes are the mover's wheel parts (a part whose hull fails is not one).
-JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t *wheels = nullptr) {
-    if (wheels) *wheels = 0;
+JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t &wheels, JPH::MassProperties &mass) {
+    wheels = 0;
     if (m.kind == smoke::Mover::HULL && m.hullAsMesh && m.mass <= 0) return TwoSidedMesh(m);
     if (m.kind == smoke::Mover::BOX) {
         V3 h{std::max(m.h.x, 0.05f), std::max(m.h.y, 0.05f), std::max(m.h.z, 0.05f)};
@@ -681,34 +694,53 @@ JPH::RefConst<JPH::Shape> CarShape(const smoke::Mover &m, uint64_t *wheels = nul
     if (!m.hullParts || m.hullParts->empty()) return nullptr;
     HullCache next;
     HullCache &previous = g_cookedHulls[m.key];
-    JPH::StaticCompoundShapeSettings cs;
+    JPH::StaticCompoundShapeSettings contact, inertia;
     for (size_t i = 0; i < m.hullParts->size(); i++) {
         const std::vector<V3> &part = (*m.hullParts)[i];
         const uint64_t revision = m.hullRevisions ? (*m.hullRevisions)[i] : 0;
-        JPH::RefConst<JPH::Shape> hull;
+        const uint8_t flags = m.partFlags ? (*m.partFlags)[i] : smoke::Mover::MassVolume;
+        const bool wheel = (flags & smoke::Mover::Wheel) != 0;
+        CarPartShapes shapes;
         auto cached = previous.find(revision);
-        if (revision && cached != previous.end()) hull = cached->second;
-        else if (m.hullIsTriangles && (i >= 64 || !(m.wheelParts >> i & 1))) {
-            hull = model_physics::CookMesh(part, static_cast<int>(i) != m.hullExterior);
-        }
+        if (revision && cached != previous.end()) shapes = cached->second;
         else {
-            JPH::Array<JPH::Vec3> pts;
-            pts.reserve(part.size());
-            for (const V3 &p : part) pts.push_back(J(p));
-            JPH::ConvexHullShapeSettings hs(pts, 0.01f);
-            if (m.nativeWheels && i < m.nativeWheels->size()) hs.mUserData = (*m.nativeWheels)[i];
-            auto result = hs.Create();
-            if (result.IsValid()) hull = result.Get();
+            if (flags & smoke::Mover::MassVolume) {
+                JPH::Array<JPH::Vec3> pts;
+                pts.reserve(part.size());
+                for (const V3 &p : part) pts.push_back(J(p));
+                JPH::ConvexHullShapeSettings hs(pts, 0.01f);
+                if (m.nativeWheels && i < m.nativeWheels->size()) hs.mUserData = (*m.nativeWheels)[i];
+                auto result = hs.Create();
+                if (result.IsValid()) shapes.volume = result.Get();
+            }
+            shapes.surface = m.partFlags && !wheel ? TriangleMesh(part, (flags & smoke::Mover::TwoSided) != 0) : shapes.volume;
         }
-        if (revision) next.emplace(revision, hull);
-        if (!hull) continue;
-        if (wheels && i < 64 && (m.wheelParts >> i & 1) && cs.mSubShapes.size() < 64) *wheels |= 1ull << cs.mSubShapes.size();
-        cs.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), hull);
+        if (revision) next.emplace(revision, shapes);
+        if (shapes.volume && m.mass > 0.f) inertia.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shapes.volume);
+        if (!shapes.surface) continue;
+        if (wheel && contact.mSubShapes.size() < 64) wheels |= 1ull << contact.mSubShapes.size();
+        contact.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), shapes.surface);
     }
     previous.swap(next);
-    if (cs.mSubShapes.empty()) return nullptr;
-    JPH::ShapeSettings::ShapeResult r = cs.Create();
-    return r.IsValid() ? r.Get() : nullptr;
+    auto collision = contact.Create();
+    if (!collision.IsValid()) return nullptr;
+    JPH::RefConst<JPH::Shape> shape = collision.Get();
+    if (m.mass <= 0.f || !shape->MustBeStatic()) return shape;
+
+    // The old volumes determine inertia and center of mass only. Contacts use the posed triangles.
+    const auto proxy = inertia.Create();
+    const JPH::Vec3 current = shape->GetCenterOfMass();
+    JPH::Vec3 center;
+    if (proxy.IsValid()) {
+        mass = proxy.Get()->GetMassProperties();
+        center = proxy.Get()->GetCenterOfMass();
+    } else {
+        const auto bounds = shape->GetLocalBounds();
+        mass.SetMassAndInertiaOfSolidBox(JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(.05f)), 1.0f);
+        center = current + bounds.GetCenter();
+    }
+    mass.ScaleToMass(m.mass);
+    return new JPH::OffsetCenterOfMassShape(shape, center - current);
 }
 
 // A pose for a mover: position (Jolt space) and rotation, and the shape it needs (null: keep the one it has).
@@ -730,29 +762,6 @@ bool PoseOf(const smoke::Mover &m, V3 *pos, JPH::Quat *rot, unsigned *version) {
     return false;
 }
 
-JPH::MassProperties CarMassProperties(const JPH::Shape &shape, float mass) {
-    if (!shape.MustBeStatic()) {
-        auto properties = shape.GetMassProperties();
-        properties.ScaleToMass(mass);
-        return properties;
-    }
-
-    // Open visual meshes have no defined volume. Use their bounds for inertia
-    // only; the solver still meets the original exterior triangles.
-    const auto bounds = shape.GetLocalBounds();
-    JPH::MassProperties properties;
-    properties.SetMassAndInertiaOfSolidBox(JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(.05f)), 1.0f);
-    properties.ScaleToMass(mass);
-    properties.Translate(bounds.GetCenter());
-    return properties;
-}
-
-JPH::EMotionQuality CarMotionQuality(const JPH::Shape &shape) {
-    // Triangle surfaces have no inner radius for body-level CCD. Convex
-    // limbs can still sweep continuously against them.
-    return shape.GetInnerRadius() > 0.f ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
-}
-
 Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &rot, unsigned version, bool *created) {
     JPH::BodyInterface &bi = Bodies();
     *created = false;
@@ -760,17 +769,20 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
     auto it = g_kinematic.find(m.key);
     if (car && it != g_kinematic.end() && it->second.version != version && it->second.dynamic == (m.mass > 0)) {
         uint64_t wheels = 0;
-        auto shape = CarShape(m, &wheels);
+        JPH::MassProperties mass;
+        auto shape = CarShape(m, wheels, mass);
         if (!shape) return nullptr;
         Kinematic &k = it->second;
         bi.SetShape(k.body, shape, false, JPH::EActivation::Activate);
         if (k.dynamic) {
-            bi.SetMotionQuality(k.body, CarMotionQuality(*shape));
-            // SetShape's default density would overwrite the game's vehicle mass.
-            const auto properties = CarMassProperties(*shape, m.mass);
+            if (!shape->MustBeStatic()) {
+                mass = shape->GetMassProperties();
+                mass.ScaleToMass(m.mass);
+            }
+            bi.SetMotionQuality(k.body, shape->GetInnerRadius() > 0.f ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete);
             JPH::BodyLockWrite lock(g_w->system->GetBodyLockInterfaceNoLock(), k.body);
             auto *motion = lock.GetBody().GetMotionProperties();
-            motion->SetMassProperties(motion->GetAllowedDOFs(), properties);
+            motion->SetMassProperties(motion->GetAllowedDOFs(), mass);
             g_wheelParts[k.body.GetIndexAndSequenceNumber()] = wheels;
         }
         k.version = version;
@@ -787,7 +799,8 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
     if (it != g_kinematic.end()) return &it->second;
     JPH::RefConst<JPH::Shape> shape;
     uint64_t wheels = 0;
-    if (car) shape = CarShape(m, &wheels);
+    JPH::MassProperties mass;
+    if (car) shape = CarShape(m, wheels, mass);
     else shape = new JPH::CapsuleShape(std::max(0.5f * Len(m.p1 - m.p0), 0.01f), std::max(m.r, 0.01f));
     if (!shape) return nullptr;
     bool dyn = car && m.mass > 0;
@@ -802,9 +815,12 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
         s.mLinearDamping = 0.0f;
         s.mAngularDamping = 0.0f;
         s.mAllowSleeping = false;
-        s.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
-        s.mMassPropertiesOverride = CarMassProperties(*shape, m.mass);
-        s.mMotionQuality = CarMotionQuality(*shape);
+        // A triangle mesh cannot be a LinearCast source. Convex ragdoll segments can still sweep against it.
+        s.mMotionQuality = shape->GetInnerRadius() > 0.f ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+        if (shape->MustBeStatic()) {
+            s.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+            s.mMassPropertiesOverride = mass;
+        }
     }
     JPH::BodyID id = bi.CreateAndAddBody(s, JPH::EActivation::Activate);
     if (id.IsInvalid()) return nullptr;
@@ -818,16 +834,8 @@ Kinematic *KinematicFor(const smoke::Mover &m, const V3 &pos, const JPH::Quat &r
     return &g_kinematic.emplace(m.key, nk).first->second;
 }
 
-void BeginMotionWindow(JPH::BodyInterface &bodies, const Kinematic &body, V3 position,
-                       JPH::QuatArg rotation, float fraction) {
-    const V3 start = body.pos + (position - body.pos) * fraction;
-    bodies.SetPositionAndRotation(body.body, J(start), body.rot.SLERP(rotation, fraction),
-                                  JPH::EActivation::Activate);
-}
-
-void ApplyKinematics(float dt, float step, const std::vector<smoke::Mover> &movers) {
+void ApplyKinematics(float dt, const std::vector<smoke::Mover> &movers) {
     JPH::BodyInterface &bi = Bodies();
-    const float skipped = dt > step ? (dt - step) / dt : 0.f;
     g_tick++;
     for (const smoke::Mover &m : movers) {
         V3 pos; JPH::Quat rot; unsigned version;
@@ -845,14 +853,14 @@ void ApplyKinematics(float dt, float step, const std::vector<smoke::Mover> &move
             if (jump) {
                 bi.SetPositionAndRotation(k.body, J(pos), rot, JPH::EActivation::Activate);
             } else {
-                BeginMotionWindow(bi, k, pos, rot, skipped);
+                bi.SetPositionAndRotation(k.body, J(k.pos), k.rot, JPH::EActivation::Activate);
                 JPH::Quat dq = (rot * k.rot.Conjugated()).Normalized();
                 if (dq.GetW() < 0) dq = -dq;
                 JPH::Vec3 axis;
                 float angle;
                 dq.GetAxisAngle(axis, angle);
                 if (angle > 1e-6f) w = axis * (angle / dt);
-                JPH::Vec3 comOffset = bi.GetRotation(k.body) * bi.GetShape(k.body)->GetCenterOfMass();
+                JPH::Vec3 comOffset = k.rot * bi.GetShape(k.body)->GetCenterOfMass();
                 v = J(pos - k.pos) * (1.0f / dt) + w.Cross(comOffset);
             }
             bi.SetLinearAndAngularVelocity(k.body, v, w);
@@ -871,8 +879,7 @@ void ApplyKinematics(float dt, float step, const std::vector<smoke::Mover> &move
             k.seen = g_tick;
             continue;   // (k.pos, k.rot: where the body is)
         } else {
-            if (skipped > 0) BeginMotionWindow(bi, k, pos, rot, skipped);
-            bi.MoveKinematic(k.body, J(pos), rot, step);
+            bi.MoveKinematic(k.body, J(pos), rot, dt);
             k.still = false;
         }
         k.pos = pos;
@@ -905,8 +912,24 @@ void DropCabin(std::unordered_map<const void *, Kinematic>::iterator it) {
     g_cabins.erase(it);
 }
 
+JPH::RefConst<JPH::Shape> TriangleMesh(const std::vector<V3> &points, bool twoSided, bool triangleIds) {
+    if (points.size() < 3) return nullptr;
+    JPH::TriangleList tris;
+    tris.reserve(points.size() / 3 * (twoSided ? 2 : 1));
+    for (size_t t = 0; t + 2 < points.size(); t += 3) {
+        const auto a = J(points[t]), b = J(points[t + 1]), c = J(points[t + 2]);
+        const auto triangle = static_cast<unsigned>(t / 3);
+        tris.emplace_back(a, b, c, 0, triangle);
+        if (twoSided) tris.emplace_back(a, c, b, 0, triangle);
+    }
+    JPH::MeshShapeSettings ms(tris);
+    ms.mPerTriangleUserData = triangleIds;
+    JPH::ShapeSettings::ShapeResult r = ms.Create();
+    return r.IsValid() ? r.Get() : nullptr;
+}
+
 JPH::RefConst<JPH::Shape> TwoSidedMesh(const smoke::Mover &m) {
-    return m.hull && m.hullIsTriangles ? model_physics::CookMesh(*m.hull, true) : nullptr;
+    return m.hull && m.hullIsTriangles ? TriangleMesh(*m.hull, true, true) : nullptr;
 }
 
 bool AddCabinPanel(JPH::StaticCompoundShapeSettings &cabin, const V3 *triangle, V3 outward) {
@@ -976,9 +999,8 @@ JPH::RefConst<JPH::Shape> CabinShape(const smoke::Mover &m) {
     return TwoSidedMesh(fallback);
 }
 
-void ApplyCabins(float dt, float step, const std::vector<smoke::Mover> &movers) {
+void ApplyCabins(float dt, const std::vector<smoke::Mover> &movers) {
     JPH::BodyInterface &bi = Bodies();
-    const float skipped = dt > step ? (dt - step) / dt : 0.f;
     for (const smoke::Mover &m : movers) {
         if (m.kind != smoke::Mover::HULL || !g_cabinWanted.count(m.key)) continue;
         V3 pos; JPH::Quat rot; unsigned version;
@@ -1009,7 +1031,6 @@ void ApplyCabins(float dt, float step, const std::vector<smoke::Mover> &movers) 
             JPH::BodyID id = bi.CreateAndAddBody(s, JPH::EActivation::Activate);
             if (id.IsInvalid()) continue;
             g_cabins[m.key] = Kinematic{id, version, g_tick, pos};
-            g_cabins[m.key].rot = rot;
             g_cabins[m.key].backedWreck = m.wreckInterior != nullptr;
             continue;
         }
@@ -1020,20 +1041,11 @@ void ApplyCabins(float dt, float step, const std::vector<smoke::Mover> &movers) 
             bi.GetPositionAndRotation(k.body, fromPos, fromRot);
             bi.SetPositionAndRotation(k.body, J(pos), rot, JPH::EActivation::Activate);
             JLOG("jolt: car %p's cabin jumped %.2f m (dt %.3f): its seated carried with it", m.key, Len(pos - k.pos), dt);
-            if (g_cabinJump) g_cabinJump(m.key, fromPos, fromRot, JPH::Vec3(J(pos)), rot, false);
+            if (g_cabinJump) g_cabinJump(m.key, fromPos, fromRot, JPH::Vec3(J(pos)), rot);
         } else {
-            if (skipped > 0) {
-                JPH::RVec3 fromPos;
-                JPH::Quat fromRot;
-                bi.GetPositionAndRotation(k.body, fromPos, fromRot);
-                BeginMotionWindow(bi, k, pos, rot, skipped);
-                if (g_cabinJump)
-                    g_cabinJump(m.key, fromPos, fromRot, bi.GetPosition(k.body), bi.GetRotation(k.body), true);
-            }
-            bi.MoveKinematic(k.body, J(pos), rot, step);
+            bi.MoveKinematic(k.body, J(pos), rot, dt);
         }
         k.pos = pos;
-        k.rot = rot;
         k.seen = g_tick;
     }
     for (auto it = g_cabins.begin(); it != g_cabins.end();) {
@@ -1464,6 +1476,55 @@ float AngularSurfaceSpeed(const JPH::Body &body) {
     return radius.Length() * body.GetAngularVelocity().Length();
 }
 
+// LinearCast is driven by the convex body's own translation. An almost
+// stationary limb will not cast against a moving car whose mesh has no inner
+// radius. Bound the relative surface travel for those pairs before stepping.
+int CollisionSteps(float dt) {
+    const int ordinary = std::max(1, (int)std::ceil(dt * 120.0f - 1e-3f));
+    int steps = ordinary;
+    const auto &locks = g_w->system->GetBodyLockInterfaceNoLock();
+    const auto &query = g_w->system->GetBroadPhaseQuery();
+    const auto &settings = g_w->system->GetPhysicsSettings();
+    const float slop = settings.mPenetrationSlop;
+    const JPH::SpecifiedBroadPhaseLayerFilter moving(BP::kMoving);
+    const JPH::SpecifiedObjectLayerFilter dynamic(kDynamic);
+    for (const auto &[owner, proxy] : g_kinematic) {
+        if (!proxy.dynamic) continue;
+        JPH::BodyLockRead lock(locks, proxy.body);
+        const auto &car = lock.GetBody();
+        if (car.GetShape()->GetInnerRadius() > 0.f) continue;
+        const JPH::Vec3 velocity = car.GetLinearVelocity();
+        const float angular = AngularSurfaceSpeed(car);
+        if ((velocity.Length() + angular) * dt <= slop * ordinary) continue;
+        JPH::AABox bounds = car.GetWorldSpaceBounds();
+        JPH::AABox end = bounds;
+        end.Translate(velocity * dt);
+        bounds.Encapsulate(end);
+        bounds.ExpandBy(JPH::Vec3::sReplicate(angular * dt + settings.mSpeculativeContactDistance));
+        const auto visit = [&](JPH::BodyID id) {
+            const auto pass = g_passCar.find(id.GetIndexAndSequenceNumber());
+            if (pass != g_passCar.end() && pass->second == owner) return;
+            JPH::BodyLockRead candidate(locks, id);
+            const auto &body = candidate.GetBody();
+            const float radius = body.GetShape()->GetInnerRadius();
+            if (!body.IsDynamic() || radius <= 0.f) return;
+            const float travel = ((velocity - body.GetLinearVelocity()).Length() + angular + AngularSurfaceSpeed(body)) * dt;
+            // A sample before the centre passes the face lets the contact
+            // solver push along the exterior normal. Retain its own slop for
+            // the minimum representable distance.
+            const float advance = std::max(slop, radius - slop);
+            steps = std::max(steps, (int)std::ceil(travel / advance));
+        };
+        struct Candidates final : JPH::CollideShapeBodyCollector {
+            explicit Candidates(const decltype(visit) &visitor) : visit(visitor) {}
+            void AddHit(const JPH::BodyID &hit) override { visit(hit); }
+            const decltype(visit) &visit;
+        } collector(visit);
+        query.CollideAABox(bounds, collector, moving, dynamic);
+    }
+    return steps;
+}
+
 // A swept contact is a speculative, unilateral velocity constraint. Use a
 // Jolt constraint so it is solved with floor contacts, props and the car's
 // own mass and inertia, within the ordinary world step.
@@ -1645,17 +1706,11 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     Recentre(player);
     SetSceneryFocus(player);
     ApplyScenery();
-    // Keep at most four 120 Hz substeps per native tick. Otherwise an expensive
-    // contact increases the next tick's interval and asks for even more solves.
-    // Keep the entire native interval so bodies and their timers stay in sync
-    // during sustained low frame rates.
-    constexpr int maxCollisionSteps = 4;
-    constexpr float substepsPerSecond = 120.f;
-    ApplyKinematics(dt, dt, movers);
-    ApplyCabins(dt, dt, movers);
+    ApplyKinematics(dt, movers);
+    ApplyCabins(dt, movers);
     if (attachSeats) attachSeats();
     if (dt <= 0) { g_occupantCabins.clear(); return; }
-    const int ordinarySteps = std::clamp((int)std::ceil(dt * substepsPerSecond - 1e-3f), 1, maxCollisionSteps);
+    // Integrate the same mission interval used for mover velocities and recovery timers.
     double t0 = Now();
     auto *rigidTrace = g_w->rigidTrace.get();
     if (rigidTrace) rigidTrace->Begin(*g_w->system, dt);
@@ -1664,7 +1719,7 @@ void Step(float dt, const std::vector<smoke::Mover> &movers, const V3 *player, v
     ApplyWater(dt);
     if (rigidTrace) rigidTrace->Scan(*g_w->system, "after external forces");
     for (auto &entry : g_holder) entry.second.touching = false;
-    const int collisionSteps = ordinarySteps;
+    const int collisionSteps = CollisionSteps(dt);
     auto sweptContacts = VehicleSweptContacts(dt, collisionSteps);
     if (!sweptContacts.empty()) {
         g_sweptContactSpeedTolerance = g_w->system->GetPhysicsSettings().mPenetrationSlop * collisionSteps / dt;
@@ -1793,13 +1848,15 @@ std::string DescribeCar(const void *car) {
             s += Fmt("\n  cabin: %u solid panels", panels);
         }
     }
-    JPH::Vec3 com = shape->GetCenterOfMass();
-    if (shape->GetSubType() != JPH::EShapeSubType::StaticCompound) {
-        JPH::AABox b = shape->GetLocalBounds();
+    const JPH::Shape *geometry = CarGeometry(shape);
+    JPH::Vec3 com = geometry->GetCenterOfMass();
+    if (geometry->GetSubType() != JPH::EShapeSubType::StaticCompound) {
+        JPH::AABox b = geometry->GetLocalBounds();
+        if (geometry->GetSubType() == JPH::EShapeSubType::Mesh) s += "\n  model triangles";
         return s + Fmt("\n  one shape: x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f", b.mMin.GetX() + com.GetX(), b.mMax.GetX() + com.GetX(),
                        b.mMin.GetY() + com.GetY(), b.mMax.GetY() + com.GetY(), b.mMin.GetZ() + com.GetZ(), b.mMax.GetZ() + com.GetZ());
     }
-    auto *cs = static_cast<const JPH::StaticCompoundShape *>(shape.GetPtr());
+    auto *cs = static_cast<const JPH::StaticCompoundShape *>(geometry);
     for (JPH::uint i = 0; i < cs->GetNumSubShapes(); i++) {
         const JPH::CompoundShape::SubShape &sub = cs->GetSubShape(i);
         JPH::AABox b = sub.mShape->GetLocalBounds().Transformed(sub.GetLocalTransformNoScale(JPH::Vec3::sReplicate(1.0f)));
@@ -1807,7 +1864,7 @@ std::string DescribeCar(const void *car) {
         bool wheel = wheels != g_wheelParts.end() && i < 64 && (wheels->second >> i & 1);
         s += Fmt("\n  part %2u: x %5.2f..%5.2f  y %5.2f..%5.2f  z %5.2f..%5.2f%s", i, b.mMin.GetX() + com.GetX(), b.mMax.GetX() + com.GetX(),
                  b.mMin.GetY() + com.GetY(), b.mMax.GetY() + com.GetY(), b.mMin.GetZ() + com.GetZ(), b.mMax.GetZ() + com.GetZ(),
-                 wheel ? "  wheel" : "");
+                 wheel ? "  wheel" : sub.mShape->GetSubType() == JPH::EShapeSubType::Mesh ? "  model triangles" : "");
     }
     return s;
 }
@@ -1824,9 +1881,7 @@ int CarPartOf(const JPH::BodyID &car, unsigned subShapeId) {
     JPH::SubShapeID sub;
     sub.SetValue(subShapeId);
     JPH::RefConst<JPH::Shape> shape = Bodies().GetShape(car);
-    if (!shape || shape->GetSubType() != JPH::EShapeSubType::StaticCompound) return -1;
-    JPH::SubShapeID rest;
-    return (int)static_cast<const JPH::StaticCompoundShape *>(shape.GetPtr())->GetSubShapeIndexFromID(sub, rest);
+    return CarPartOfSub(shape, sub);
 }
 
 const void *KinematicOwner(const JPH::BodyID &id) {

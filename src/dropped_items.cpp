@@ -162,7 +162,8 @@ void Sync() {
         JPH::RVec3 point;
         JPH::Quat rotation;
         bodies.GetPositionAndRotation(item.body, point, rotation);
-        const V3 pos = jolt_world::ToWorld({point.GetX(), point.GetY(), point.GetZ()});
+        const V3 pos = model_physics::DrawPosition(item.body,
+            jolt_world::ToWorld({point.GetX(), point.GetY(), point.GetZ()}), rotation);
         const MmlVec3 position{pos.x, pos.y, pos.z};
         const float q[] = {rotation.GetW(), -rotation.GetX(), -rotation.GetY(), -rotation.GetZ()};
         if (mod::H->dropped_item_pose(mod::M, item.handoff.id, &position, q)) return false;
@@ -250,6 +251,8 @@ std::string State() {
             DescribeContact(item.firstContact).c_str(), DescribeContact(item.deepestContact).c_str());
         out += "}";
     }
+    for (uint32_t id : g_unreadable)
+        out += Fmt("%s{\"id\":%u,\"body\":false,\"reason\":\"uncookable_model\"}", out.size() == 1 ? "" : ",", id);
     return out + "]";
 }
 

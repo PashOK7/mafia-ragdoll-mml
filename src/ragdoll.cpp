@@ -30,12 +30,8 @@ bool ReadPose(Ragdoll::PoseSnap *pose) {
     return true;
 }
 
-float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
-
-} // namespace
-
 // Keep only the small rest skeleton; the SDK releases all parsed meshes immediately after calibration.
-bool Ragdoll::ReferencePose(void *model, PoseSnap *out, std::string *err) {
+bool ReferencePose(void *model, Ragdoll::PoseSnap *out, std::string *err) {
     static std::unordered_map<std::string, Ragdoll::PoseSnap> cache;
     char file[512]{};
     if (!mod::H->model_file(mod::M, model, file, sizeof file)) { *err = "no model file for skeleton calibration"; return false; }
@@ -62,6 +58,11 @@ bool Ragdoll::ReferencePose(void *model, PoseSnap *out, std::string *err) {
     cache.emplace(file,pose); *out=pose;
     return true;
 }
+
+float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+} // namespace
+
 
 // ------------------------------------------------------------------ quaternion helpers
 

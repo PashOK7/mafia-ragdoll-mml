@@ -52,7 +52,7 @@ static bool ModelSurfaceTest(model_physics::RigidContact contactType) {
     const Surface rails{{{-1,0,-.5f},{-.4f,0,-.5f},{-.4f,0,.5f},{-1,0,.5f},
                          {.4f,0,-.5f},{1,0,-.5f},{1,0,.5f},{.4f,0,.5f}},
                         {0,2,1,0,3,2,4,6,5,4,7,6}};
-    const auto model = Cook(rails, Kind::Rigid, .004f, contactType);
+    const auto model = Cook(rails, .004f, contactType);
     if (!model || model->collider->GetSubType() != EShapeSubType::StaticCompound) return false;
     if (static_cast<const StaticCompoundShape *>(model->collider.GetPtr())->GetNumSubShapes() != 2) return false;
     const auto body = CreateRigid(model, {.position={14,10,14}, .rotation=Quat::sIdentity(),
@@ -97,7 +97,7 @@ static bool ClosedConcaveContactTest() {
         bin.indices.insert(bin.indices.end(), {a,a+4,b+4,a,b+4,b});
     }
     bin.indices.insert(bin.indices.end(), {0,1,2,0,2,3,12,14,13,12,15,14});
-    const auto model = Cook(bin, Kind::Rigid);
+    const auto model = Cook(bin);
     if (!model) {
         std::puts("FAIL: watertight concave bin did not cook");
         return false;
@@ -113,7 +113,32 @@ static bool ClosedConcaveContactTest() {
     const bool recess = contains(Vec3(0,.8f,0)), outside = contains(Vec3(1.05f,.8f,0));
     std::printf("Closed concave bin: volume %.5f, floor %d, wall %d, recess %d, outside %d\n",
                 volume, floor, wall, recess, outside);
-    return std::abs(volume - 3.064f) < .001f && floor && wall && !recess && !outside;
+    if (std::abs(volume - 3.064f) >= .001f || !floor || !wall || recess || outside) return false;
+
+    // The small cells fall below Jolt's fixed minimum triangle area in metres.
+    // Offsetting the mesh also checks that the cooked cell origins are restored.
+    constexpr float scale = .0008f;
+    const V3 offset{.0625f, -.125f, .25f};
+    for (auto &p : bin.vertices) p = offset + p * scale;
+    const auto tiny = Cook(bin);
+    if (!tiny) { std::puts("FAIL: small concave component did not cook"); return false; }
+    const auto &small = *tiny->collider;
+    const auto centre = small.GetCenterOfMass();
+    const float relativeVolume = small.GetVolume() / (scale * scale * scale);
+    std::printf("Small bin: normalized volume %.6f\n", relativeVolume);
+    return std::abs(relativeVolume - volume) < .003f &&
+           std::abs(centre.GetX() - offset.x) < 1e-6f && std::abs(centre.GetZ() - offset.z) < 1e-6f &&
+           std::abs(centre.GetY() - offset.y - shape.GetCenterOfMass().GetY() * scale) < 1e-6f;
+}
+
+static bool TwoSidedPanelTest() {
+    // Different diagonals on each side yield a closed edge graph with zero volume.
+    const model_physics::Surface panel{{{0,0,0},{.4f,0,0},{.4f,0,.2f},{0,0,.2f}},
+                                      {0,1,2,0,2,3, 0,3,1,1,3,2}};
+    const auto model = model_physics::Cook(panel);
+    const float volume = model ? model->collider->GetVolume() : 0;
+    std::printf("Two-sided sheet: volume %.7f\n", volume);
+    return std::abs(volume - .4f * .2f * .004f) < 1e-6f;
 }
 
 static bool OpenRoofContactTest() {
@@ -122,9 +147,9 @@ static bool OpenRoofContactTest() {
     Surface roof{{{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},
                   {-1,.4f,-1},{1,.4f,-1},{1,.4f,1},{-1,.4f,1}},
                  {0,4,5,0,5,1,1,5,6,1,6,2,2,6,7,2,7,3,3,7,4,3,4,0,4,7,6,4,6,5}};
-    const auto open = Cook(roof, Kind::Rigid);
+    const auto open = Cook(roof);
     roof.indices.insert(roof.indices.end(), {0,1,2,0,2,3});
-    const auto closed = Cook(roof, Kind::Rigid);
+    const auto closed = Cook(roof);
     if (!open || !closed) return false;
     auto distanceFromBelow = [](const Shape &shape) {
         RayCastResult hit;
@@ -307,6 +332,48 @@ static bool GroundedBodyCarTest() {
     return lift > 0 && lift < .18f && turn > 0 && turn < .32f && travel > .4f;
 }
 
+static bool SweptBumperTest(float speed, float dt) {
+    using namespace JPH;
+    // Closed, thin front panel. The stationary shin is outside contact range
+    // at the start but within the swept volume of the native car's motion.
+    const V3 v[] = {{-1,-.15f,-.03f},{1,-.15f,-.03f},{1,.15f,-.03f},{-1,.15f,-.03f},
+                    {-1,-.15f,0},{1,-.15f,0},{1,.15f,0},{-1,.15f,0}};
+    const unsigned faces[][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},
+                                 {3,7,6,2},{0,4,7,3},{1,2,6,5}};
+    std::vector<std::vector<V3>> model(1);
+    for (const auto &f : faces)
+        for (auto index : {f[0], f[1], f[2], f[0], f[2], f[3]})
+            model[0].push_back(v[index]);
+    const std::vector<uint8_t> flags{smoke::Mover::MassVolume};
+    smoke::Mover car;
+    car.kind = smoke::Mover::HULL;
+    car.key = &car;
+    car.mass = 1500;
+    car.c = {16,10,0};
+    car.ax[0] = {1,0,0}; car.ax[1] = {0,1,0}; car.ax[2] = {0,0,1};
+    car.hullParts = &model;
+    car.partFlags = &flags;
+    car.shapeVersion = 1;
+
+    BodyCreationSettings shin(new CapsuleShape(.08f,.055f), RVec3(16,10,.085f),
+        Quat::sIdentity(), EMotionType::Dynamic, jolt_world::kDynamic);
+    shin.mGravityFactor = 0;
+    shin.mMotionQuality = EMotionQuality::LinearCast;
+    auto &bodies = jolt_world::Bodies();
+    const auto id = bodies.CreateAndAddBody(shin, EActivation::Activate);
+    jolt_world::Step(dt,{car},nullptr);
+    car.c.z += speed * dt;
+    jolt_world::Step(dt,{car},nullptr);
+    const auto pos = bodies.GetPosition(id);
+    const auto vel = bodies.GetLinearVelocity(id);
+    bodies.RemoveBody(id);
+    bodies.DestroyBody(id);
+    jolt_world::Step(dt,{},nullptr);
+    std::printf("Swept bumper %.0f m/s @ %.0f Hz: shin z %.3f, vz %.3f m/s; panel target %.3f\n",
+                speed,1.f/dt,pos.GetZ(),vel.GetZ(),car.c.z);
+    return vel.GetZ() > .5f * speed && pos.GetZ() + .015f > car.c.z;
+}
+
 static bool VehicleSurfaceTest() {
     using namespace JPH;
     std::vector<std::vector<V3>> surfaces(1);
@@ -325,7 +392,8 @@ static bool VehicleSurfaceTest() {
     car.c = {16, 10, 0};
     car.ax[0] = {1,0,0}; car.ax[1] = {0,1,0}; car.ax[2] = {0,0,1};
     car.hullParts = &surfaces;
-    car.hullExterior = 0;
+    const std::vector<uint8_t> flags{smoke::Mover::MassVolume};
+    car.partFlags = &flags;
     car.hull = &surfaces[0];
     car.hullIsTriangles = true;
     auto &physics = jolt_world::Bodies();
@@ -361,14 +429,15 @@ static bool SweptLooseItemsTest(float speed, float dt, bool railway, float yaw =
     car.hullParts = &model;
     car.hullAsMesh = railway;
     car.hull = &model[0];
-    car.hullExterior = 0;
+    const std::vector<uint8_t> flags{smoke::Mover::MassVolume};
+    car.partFlags = &flags;
     car.hullIsTriangles = true;
     car.shapeVersion = 1;
 
     const model_physics::Surface face{
         {{-.16f,-.08f,0},{.16f,-.08f,0},{.16f,.08f,0},{-.16f,.08f,0}},
         {0,1,2,0,2,3}};
-    const auto panel = model_physics::Cook(face, model_physics::Kind::Rigid, .004f, model_physics::RigidContact::Shell);
+    const auto panel = model_physics::Cook(face, .004f, model_physics::RigidContact::Shell);
     if (!panel) return false;
     const RefConst<Shape> cylinder = new CylinderShape(.026f, .009f, 0.f);
     auto &bodies = jolt_world::Bodies();
@@ -449,13 +518,15 @@ int main(int, char **) {
     }
     std::string error;
     if (!jolt_world::Start(nullptr, {}, &error)) { std::puts(error.c_str()); return 1; }
-    if (!OpenRoofContactTest() || !ClosedConcaveContactTest()) return 1;
+    if (!OpenRoofContactTest() || !ClosedConcaveContactTest() || !TwoSidedPanelTest()) return 1;
     if (!ModelSurfaceTest(model_physics::RigidContact::Solid) || !ModelSurfaceTest(model_physics::RigidContact::Shell)) {
         std::puts("FAIL: both contact policies must merge coplanar faces, preserve openings and receive off-centre shots");
         return 1;
     }
     if (!VehicleSurfaceTest()) return 1;
-    bool swept = SweptLooseItemsTest(23, 1.f / 60.f, false);
+    bool swept = SweptBumperTest(23, 1.f / 60.f);
+    swept &= SweptBumperTest(35, 1.f / 30.f);
+    swept &= SweptLooseItemsTest(23, 1.f / 60.f, false);
     swept &= SweptLooseItemsTest(35, 1.f / 30.f, false);
     swept &= SweptLooseItemsTest(23, 1.f / 60.f, true);
     swept &= SweptLooseItemsTest(0, 1.f / 30.f, false, .6f);
